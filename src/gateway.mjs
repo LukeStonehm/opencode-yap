@@ -4,6 +4,7 @@ import { inputs, YapError } from './protocol.mjs';
 export const DEFAULT_PORT = 7437;
 export const DEFAULT_URL = `http://127.0.0.1:${DEFAULT_PORT}`;
 const MAX_BODY = 16 * 1024;
+export const serverOptions = { maxHeaderSize: 8192, requestTimeout: 10000, headersTimeout: 5000 };
 const statuses = {
   INVALID: 400, UNAUTHORIZED: 401, NOT_FOUND: 404, CONFLICT: 409, UNAVAILABLE: 503,
 };
@@ -11,6 +12,9 @@ const statuses = {
 export function brokerOrigin(value) {
   let url;
   try { url = new URL(value); } catch { /* Reject malformed origins below. */ }
+  if (url?.protocol === 'https:' && process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') {
+    throw new YapError('INVALID', 'Yap requires TLS certificate verification.');
+  }
   if (url && !url.username && !url.password && url.pathname === '/' && !url.search && !url.hash &&
       (url.protocol === 'https:' || (url.protocol === 'http:' &&
        ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)))) {
@@ -42,17 +46,18 @@ async function readBody(req) {
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw invalid(); }
 }
 
-export function createBroker(mailbox) {
-  const options = { maxHeaderSize: 8192, requestTimeout: 10000, headersTimeout: 5000 };
-  return createServer(options, async (req, res) => {
+// The loopback broker and the private HTTPS listener share the same five routes,
+// size limits and error format. No client-controlled URL reaches the forwarder.
+export function apiHandler(dispatch) {
+  return async (req, res) => {
     try {
       const tool = /^\/v1\/([a-z]+)$/.exec(req.url)?.[1];
       if (req.method !== 'POST' || !Object.hasOwn(inputs, tool)) {
         throw new YapError('NOT_FOUND', 'Unknown endpoint.');
       }
       const token = /^Bearer ([A-Za-z0-9_-]{32,256})$/.exec(req.headers.authorization)?.[1];
-      if (!token || req.headers.origin) throw new YapError('UNAUTHORIZED', 'A valid Yap grant is required.');
-      const result = mailbox.call(token, tool, await readBody(req));
+      if (!token || req.headers.origin !== undefined) throw new YapError('UNAUTHORIZED', 'A valid Yap grant is required.');
+      const result = await dispatch(token, tool, await readBody(req));
       reply(res, 200, result);
     } catch (error) {
       if (!req.complete) {
@@ -63,7 +68,11 @@ export function createBroker(mailbox) {
       const { code, message } = known ? error : { code: 'UNAVAILABLE', message: 'Yap could not process the request.' };
       reply(res, statuses[code], { error: { code, message } });
     }
-  });
+  };
+}
+
+export function createBroker(mailbox) {
+  return createServer(serverOptions, apiHandler((token, tool, args) => mailbox.call(token, tool, args)));
 }
 
 // Only a local operator can set the broker URL. Never follow redirects with a grant.

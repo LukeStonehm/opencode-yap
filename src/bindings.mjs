@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { closeSync, mkdirSync, openSync, readFileSync, lstatSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, lstatSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { grantSchema, sessionSchema, YapError } from './protocol.mjs';
 import { brokerOrigin, request } from './gateway.mjs';
+import { readRegular } from './files.mjs';
 
 export function homePath() {
   return resolve(process.env.YAP_HOME || join(homedir(), '.local', 'share', 'opencode-yap'));
@@ -29,14 +30,9 @@ export function privateFile(home, filename) {
 
 export function readGrant(path) {
   try {
-    const stats = lstatSync(path);
-    if (!stats.isFile() || stats.size > 4096 || (process.platform !== 'win32' && (stats.mode & 0o077))) {
-      throw new YapError('INVALID', 'Use a private grant file (mode 0600).');
-    }
-    return grantSchema.parse(JSON.parse(readFileSync(path, 'utf8')));
-  } catch (error) {
-    if (error instanceof YapError) throw error;
-    throw new YapError('INVALID', 'Cannot read a valid Yap grant from that file.');
+    return grantSchema.parse(JSON.parse(readRegular(path, 4096).toString('utf8')));
+  } catch {
+    throw new YapError('INVALID', 'Expected a valid private grant file (mode 0600).');
   }
 }
 

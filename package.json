@@ -1,15 +1,15 @@
 {
   "name": "opencode-yap",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Private messages between named OpenCode sessions across machines",
   "license": "MIT",
   "private": true,
   "type": "module",
   "files": [
-    "bin/",
-    "src/",
-    "scripts/",
-    "test/"
+    "bin/*.mjs",
+    "src/*.mjs",
+    "scripts/*.mjs",
+    "test/*.mjs"
   ],
   "bin": {
     "yap": "bin/yap.mjs"

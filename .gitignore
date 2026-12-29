@@ -1,6 +1,14 @@
 node_modules/
 coverage/
 *.tgz
+*.tar.gz
+*.pem
+*.key
+*.crt
+*.p12
+*.sealed
+*.receiver.json
+*.watch.json
 *.sqlite
 *.sqlite-*
 *.db

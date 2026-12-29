@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-import { writeFileSync, openSync, closeSync, unlinkSync, fsyncSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { once } from 'node:events';
 import { Bindings, homePath, privateFile, readGrant, validateSession } from '../src/bindings.mjs';
+import { writeNew } from '../src/files.mjs';
 import { createBroker, DEFAULT_PORT, DEFAULT_URL } from '../src/gateway.mjs';
 import { parseAddress, YapError } from '../src/protocol.mjs';
 
@@ -11,29 +12,41 @@ const help = `Yap · private messages for named OpenCode sessions
 
 Broker host:
   yap serve [--port 7437]
-  yap grant <workspace> <alias> --server <name> --out <new-file> [--rotate]
+  yap gateway --host <private-ip> --allow <peer-ip> --cert <pem> --key <pem>
+              [--port 17437] [--broker-port 7437] [--pairing] [--archive <tgz> --sha256 <hex>]
+  yap grant <workspace> <alias> --server <name> (--out <new-file> | --seal) [--rotate]
+  yap seal <workspace> <alias> --server <name> --grant <private-file>
   yap revoke <workspace> <alias>
 
 Each participating host:
-  yap config                          Print a local OpenCode MCP config fragment
+  yap config [--ca <pem>]             Print a local OpenCode MCP config fragment
   yap bind <sessionID> <grant-file> [--url <origin>] [--replace]
+  yap pair <sessionID> <workspace> <alias> --server <name> --url <https-origin> [--replace]
   yap list                            Show bindings without credentials
   yap unbind <sessionID>
   yap watch <sessionID> [--every "5 minutes"] [--expires "in 8 hours"] [--after <id>]
   yap mcp                             Run the stdio adapter
 
-YAP_HOME selects the private data directory. The broker binds to 127.0.0.1.
-Use loopback HTTP or a trusted HTTPS origin. Watch only prints a definition.
+YAP_HOME selects the private data directory. Serve binds only to 127.0.0.1.
+Repeat --allow for each peer. Use NODE_EXTRA_CA_CERTS for a private HTTPS certificate.
+Pair prints a public key; seal or grant --seal reads it on stdin. Repeat pair to bind.
+Watch only prints a definition.
 `;
 
 const string = { type: 'string' };
 const flag = { type: 'boolean' };
 const commands = {
   serve: [0, { port: string }],
-  grant: [2, { server: string, out: string, rotate: flag }],
+  gateway: [0, {
+    host: string, allow: { ...string, multiple: true }, cert: string, key: string,
+    port: string, 'broker-port': string, pairing: flag, archive: string, sha256: string,
+  }],
+  grant: [2, { server: string, out: string, seal: flag, rotate: flag }],
+  seal: [2, { server: string, grant: string }],
   revoke: [2, {}],
-  config: [0, {}],
+  config: [0, { ca: string }],
   bind: [2, { url: string, replace: flag }],
+  pair: [3, { server: string, url: string, replace: flag }],
   list: [0, {}],
   unbind: [1, {}],
   watch: [1, { every: string, expires: string, after: string }],
@@ -57,22 +70,26 @@ function number(value, max = Number.MAX_SAFE_INTEGER) {
 
 function print(value) { process.stdout.write(`${JSON.stringify(value)}\n`); }
 
-function issue(mailbox, member, output, rotate) {
-  if (!output) throw new YapError('INVALID', 'Specify a new private grant file with --out.');
-  // Reserve the filename before changing the credential. Never overwrite an existing grant.
-  const fd = openSync(output, 'wx', 0o600);
-  try {
-    mailbox.issue({ ...member, rotate }, (grant) => {
-      writeFileSync(fd, `${JSON.stringify(grant)}\n`);
-      fsyncSync(fd);
-    });
-  } catch (error) {
-    unlinkSync(output);
-    throw error;
-  } finally {
-    closeSync(fd);
+async function publicInput() {
+  const invalid = () => new YapError('INVALID', 'Pipe the recipient’s public pairing key to stdin.');
+  if (process.stdin.isTTY) throw invalid();
+  let text = '';
+  for await (const chunk of process.stdin) {
+    text += chunk;
+    if (text.length > 2048) throw invalid();
   }
-  return { ...member, written: true };
+  if (!text.trim()) throw invalid();
+  return text;
+}
+
+async function listen(server, host, port, scheme) {
+  server.listen(port, host);
+  await once(server, 'listening');
+  const stop = () => server.close();
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  print({ url: `${scheme}://${host}:${server.address().port}` });
+  await once(server, 'close');
 }
 
 async function broker(command, a, b, options) {
@@ -81,18 +98,18 @@ async function broker(command, a, b, options) {
   try {
     if (command === 'grant') {
       const member = parseAddress({ workspace: a, alias: b, server: options.server }, true);
-      return print(issue(mailbox, member, options.out, options.rotate ?? false));
+      if (!!options.out === !!options.seal) throw new YapError('INVALID', 'Choose either --out or --seal.');
+      const issue = save => mailbox.issue({ ...member, rotate: options.rotate ?? false }, save);
+      if (options.seal) {
+        const { seal } = await import('../src/pairing.mjs');
+        return print(seal(homePath(), member, await publicInput(), issue));
+      }
+      writeNew(options.out, save => issue(grant => save(`${JSON.stringify(grant)}\n`)));
+      return print({ ...member, written: true });
     }
     if (command === 'revoke') return print(mailbox.revoke(parseAddress({ workspace: a, alias: b })));
     const port = number(options.port ?? DEFAULT_PORT, 65535);
-    const server = createBroker(mailbox);
-    server.listen(port, '127.0.0.1');
-    await once(server, 'listening');
-    const stop = () => server.close();
-    process.once('SIGINT', stop);
-    process.once('SIGTERM', stop);
-    print({ url: `http://127.0.0.1:${server.address().port}` });
-    await once(server, 'close');
+    await listen(createBroker(mailbox), '127.0.0.1', port, 'http');
   } finally {
     mailbox.close();
   }
@@ -100,11 +117,26 @@ async function broker(command, a, b, options) {
 
 async function main([command, ...args]) {
   if (!command || command === '--help' || command === '-h') return process.stdout.write(help);
-  const { values, positionals: [a, b] } = parse(command, args);
+  const { values, positionals: [a, b, c] } = parse(command, args);
   const home = homePath();
   if (command === 'config') {
     const command = [process.execPath, fileURLToPath(import.meta.url), 'mcp'];
-    return print({ mcp: { servers: { yap: { type: 'local', command, environment: { YAP_HOME: home } } } } });
+    const environment = { YAP_HOME: home };
+    if (values.ca) environment.NODE_EXTRA_CA_CERTS = resolve(values.ca);
+    return print({ mcp: { servers: { yap: { type: 'local', command, environment } } } });
+  }
+  if (command === 'gateway') {
+    const { createGateway, HTTPS_PORT } = await import('../src/https.mjs');
+    const port = number(values.port ?? HTTPS_PORT, 65535);
+    const brokerPort = number(values['broker-port'] ?? DEFAULT_PORT, 65535);
+    const gateway = createGateway({ ...values, home, brokerPort });
+    return listen(gateway, values.host, port, 'https');
+  }
+  if (command === 'seal') {
+    const { seal } = await import('../src/pairing.mjs');
+    const member = parseAddress({ workspace: a, alias: b, server: values.server }, true);
+    if (!values.grant) throw new YapError('INVALID', 'Specify an existing private grant with --grant.');
+    return print(seal(home, member, await publicInput(), save => save(readGrant(values.grant))));
   }
   if (['serve', 'grant', 'revoke'].includes(command)) return broker(command, a, b, values);
 
@@ -118,6 +150,11 @@ async function main([command, ...args]) {
     if (command === 'unbind') return print(routes.unbind(a));
     if (command === 'bind') {
       return print(await routes.bind(validateSession(a), readGrant(b), values.url ?? DEFAULT_URL, values.replace));
+    }
+    if (command === 'pair') {
+      const { pair } = await import('../src/pairing.mjs');
+      const member = parseAddress({ workspace: b, alias: c, server: values.server }, true);
+      return print(await pair(home, routes, a, member, values.url, values.replace));
     }
     if (command === 'watch') {
       const { watchDefinition } = await import('../src/watch.mjs');
@@ -134,7 +171,7 @@ async function main([command, ...args]) {
 process.umask(0o077);
 main(process.argv.slice(2)).catch((error) => {
   const reasons = {
-    EEXIST: 'Output already exists. Use a new grant file.',
+    EEXIST: 'Output already exists. Check the existing grant or pairing before retrying.',
     EACCES: 'Access denied. Check the data directory and file permissions.',
     ENOENT: 'File or directory not found.',
     EADDRINUSE: 'Port already in use.',
