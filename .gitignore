@@ -1,0 +1,13 @@
+node_modules/
+coverage/
+*.tgz
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.yap
+*.grant.json
+.env
+.env.*
+.yap/
+.DS_Store
