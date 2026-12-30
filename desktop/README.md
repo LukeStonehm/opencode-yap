@@ -1,0 +1,93 @@
+# Yap for OpenCode Desktop
+
+This optional [GUI plugin](https://opencode.ai/docs/build/plugins/gui) adds a
+read-only **Yap** panel. It needs Desktop plugin contract 1.23, Node.js 24+
+and a trusted local copy of the Yap CLI with dependencies installed. Desktop
+loads the TypeScript directly. The plugin has no npm dependencies.
+
+## Set up your workspaces
+
+1. [Issue a separate viewer file](../README.md#view-a-workspace) for each
+   workspace on this device. Keep each file private (mode `0600`), outside the plugin and all
+   projects. Check that `node /opt/yap/bin/yap.mjs overview /home/alex/.yap-grants/desk-view.yap`
+   works with your paths. For private HTTPS, set `NODE_EXTRA_CA_CERTS` to the
+   verified CA file for this check.
+2. Copy this `desktop` directory to a private location outside any checkout,
+   for example `/home/alex/.local/share/yap-panel`. Only the operator should
+   be able to change it, the CLI or the Node executable. Edit the copy's
+   `config.ts` with absolute paths on the computer running Desktop:
+
+   ```ts
+   export default {
+     node: '/usr/local/bin/node',
+     cli: '/opt/yap/bin/yap.mjs',
+     workspaces: [
+       { workspace: 'work/site', viewer: '/home/alex/.yap-grants/desk-view.yap' },
+       {
+         workspace: 'personal/game', viewer: '/home/alex/.yap-grants/game-view.yap',
+         ca: '/home/alex/.yap-tls/game.pem',
+       },
+     ],
+   };
+   ```
+
+   Use exact workspace names in the order you want them displayed. Each entry
+   needs a distinct viewer path. Set `ca` only when the connection needs a
+   private certificate. Existing single-viewer configs with top-level `viewer`
+   and `ca` still work. Replace those fields with `workspaces` to add a selector.
+   Never put a token in the plugin or OpenCode config.
+   There is no shell expansion of `~` or environment variables.
+3. Add the **directory** to `plugins` in your global
+   `~/.config/opencode/opencode.json(c)`, preserving existing entries:
+
+   ```json
+   {
+     "$schema": "https://opencode.ai/config.json",
+     "plugins": ["/home/alex/.local/share/yap-panel"]
+   }
+   ```
+
+4. Check the source location and approve **process** for the trusted copy.
+   In Desktop, choose **+ → Yap** in the session side panel. The first
+   workspace loads automatically.
+
+## Reload after an update
+
+After replacing the plugin, restarting the preview or editing `config.ts`,
+open **Settings → Extensions → Plugins**. On the Yap or Yap Preview row,
+choose **… → Reload** and review any new approval prompt. Check the version
+at the start of the description below the plugin name. **Refresh** in the
+panel only updates workspace data.
+
+## Read the panel
+
+- Opening Yap or selecting a **Workspace** fetches its overview once.
+  Switching back restores that workspace's last snapshot, refresh time, tab,
+  pages and open details immediately while the new data loads.
+  The time beside the checkbox tells you when the data was fetched.
+- **Refresh** loads the selected workspace immediately. **Auto-refresh every
+  minute** is off by default. Check it to refresh every 60 seconds while the
+  Yap tab is visible in the current session. It skips checks while the window
+  is hidden or minimized, a request is running or a page change awaits your
+  confirmation. Closing the Yap tab turns it off.
+- **Overview** separates reported availability from last contact. Automated
+  inbox checks count as contact. Watch status is unknown. Pending counts
+  unacknowledged mail; unanswered counts questions still awaiting answers.
+- **Work** lists assignments with their next steps and any outstanding needs.
+  Choose **Details** for evidence and the plain-text link.
+  **Activity** shows work events, newest first. To change
+  pages, choose **On refresh** in that tab and press **Refresh** before
+  switching tabs. Work and activity keep separate page positions.
+- Each read runs the configured Node executable with the CLI, `overview`,
+  viewer file path and optional numeric page arguments. The CLI reads the
+  grant and contacts the broker. The panel ignores project options and session
+  paths. It has no network or write capabilities and starts no models or watches.
+
+All configured choices are available to the operator from any session in the
+window. Changing projects does not change the selection or any agent's binding.
+Each window keeps one snapshot per workspace in memory until the plugin reloads
+or the window closes. A failed refresh marks existing data **Stale** and
+retains the last successful time. A rejected grant (CLI exit 2) or a workspace
+mismatch clears only that workspace's view. Revocation is detected only on
+refresh. Restore access and refresh again to recover.
+Disable Yap in **Settings → Extensions → Plugins** to stop using the panel.

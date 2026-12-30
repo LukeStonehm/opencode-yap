@@ -90,6 +90,16 @@ test('offline, busy and away preserve the cursor; downtime ages mail out after a
   assert.equal(input.state.after, 2);
 });
 
+test('broker work notices wake by ID only, ordinary information stays quiet', async () => {
+  const { tick } = watch();
+  const result = await tick([
+    mail(1, { kind: 'handoff' }), mail(2, { kind: 'reassigned' }),
+    mail(3, { kind: 'info', workWake: true, text: 'private' }), mail(4, { kind: 'info' }),
+  ]);
+  assert.deepEqual(result.send, { prompt: 'Yap inbox IDs: 1, 2, 3' });
+  assert.doesNotMatch(JSON.stringify(result), /private/);
+});
+
 test('overflow takes one page per tick and advances through quiet pages', async () => {
   const { tick, input } = watch();
   const page = Array.from({ length: 25 }, (_, i) => mail(i + 1, { kind: 'info' }));

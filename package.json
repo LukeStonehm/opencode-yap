@@ -7,6 +7,10 @@
   "type": "module",
   "files": [
     "bin/*.mjs",
+    "desktop/*.ts",
+    "desktop/package.json",
+    "desktop/plugin.toml",
+    "desktop/README.md",
     "src/*.mjs",
     "scripts/*.mjs",
     "test/*.mjs"

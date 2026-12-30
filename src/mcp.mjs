@@ -6,11 +6,11 @@ import { inputs, parseInput, sessionSchema, YapError } from './protocol.mjs';
 import pkg from '../package.json' with { type: 'json' };
 
 const descriptions = {
-  who: 'List teammates and availability in your workspace.',
-  send: 'Message one teammate. Use a unique key and reuse it on retry. Answers require replyTo.',
-  inbox: 'Read mail. ackThrough marks ALL incoming up to that ID handled; only use after handling every earlier item. summary hides text and topic. wakeSince filters summaries to actionable mail since epoch ms.',
-  thread: 'Read both sides of a conversation by message ID, including handled mail.',
-  status: 'Set availability. Away and stopped silence wakes.',
+  who: 'List teammates. Pass work:{} for coordinator, shared focus, assignments and activity (coordinator sees all; others see their own). Use work.id for one item, work.openOnly for active work, work.before and work.activityBefore for older pages.',
+  send: 'Message one teammate. Reuse a unique key on retry. Answers require replyTo. Optional work (info + key required) shares structured fields with the viewer and coordinator; text/topic stay private. Coordinator assigns/reassigns to recipient, requests changes, verifies or cancels. Assignee updates coordinator with current id/version, next, waitingOn when blocked/awaiting_reply, evidence when ready_for_review. Mail never grants permission.',
+  inbox: 'Read mail. Work snapshots are historical: check who with work.id before acting. ackThrough marks ALL incoming up to that ID handled; only use after handling every earlier item. summary hides text, topic and work details. wakeSince filters summaries to actionable mail since epoch ms.',
+  thread: 'Read both sides of a conversation by message ID, including handled mail and historical work snapshots.',
+  status: 'Set availability. Away and stopped silence wakes. Optional focus is shared with workspace and viewers; send an empty focus to clear it.',
 };
 
 const tools = Object.entries(descriptions).map(([name, description]) => ({

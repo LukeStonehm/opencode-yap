@@ -1,0 +1,9 @@
+{
+  "name": "opencode-yap-desktop",
+  "version": "0.2.3",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./gui-experimental": "./plugin.toml"
+  }
+}

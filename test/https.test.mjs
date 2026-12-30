@@ -52,11 +52,11 @@ extendedKeyUsage=serverAuth
   const env = (host, trust = true) => ({
     HOME: root, YAP_HOME: join(root, host), ...(trust && { NODE_EXTRA_CA_CERTS: cert }),
   });
-  function cli(host, args, { input, trust, fail, env: extra } = {}) {
+  function cli(host, args, { input, trust, fail, status = fail ? 1 : 0, env: extra } = {}) {
     const result = spawnSync(process.execPath, [bin, ...args], {
       cwd: root, encoding: 'utf8', timeout: 15000, env: { ...env(host, trust), ...extra }, input,
     });
-    assert.equal(result.status, fail ? 1 : 0, `unexpected exit for ${args[0]}`);
+    assert.equal(result.status, status, `unexpected exit for ${args[0]}`);
     if (fail) {
       assert.equal(result.stdout, '');
       assert.match(result.stderr, fail);
@@ -137,6 +137,29 @@ test('TLS listener validates private setup, serves only selected downloads, and 
   cli('broker', ['gateway', '--host', local], { fail: /private IPv4/ });
   const restricted = await start(...gateway, '--allow', '10.2.3.4');
   await assert.rejects(call(restricted));
+});
+
+test('overview uses the private TLS listener and preserves viewer authorization failures', { skip }, async t => {
+  const { root, start, call, flags, cli } = lab(t);
+  const broker = await start('serve', '--port', '0');
+  const url = await start(...flags, '--broker-port', new URL(broker).port);
+  const viewer = join(root, 'tablet.yap');
+  const workspace = 'work/demo';
+  cli('broker', ['grant', workspace, 'Lead', '--server', 'desk', '--out', join(root, 'lead.yap')]);
+  cli('broker', ['coordinator', workspace, 'Lead']);
+  cli('broker', ['viewer', workspace, 'tablet', '--url', url, '--out', viewer]);
+  const args = ['overview', viewer];
+  cli('client', args, { trust: false, fail: /UNAVAILABLE/ });
+  cli('client', args, { env: { NODE_TLS_REJECT_UNAUTHORIZED: '0' }, fail: /requires TLS certificate verification/ });
+  assert.equal(cli('client', args).coordinator, 'Lead');
+  const { token } = JSON.parse(readFileSync(viewer, 'utf8'));
+  const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+  const post = { method: 'POST', headers, body: '{}' };
+  assert.equal((await call(`${url}/v1/who`, post)).status, 401);
+  assert.equal((await call(`${url}/v1/viewer`, post)).status, 404);
+  assert.equal((await call(`${url}/v1/overview`, { ...post, headers: { ...headers, origin: url } })).status, 403);
+  cli('broker', ['revoke-viewer', workspace, 'tablet']);
+  cli('client', args, { fail: /UNAUTHORIZED/, status: 2 });
 });
 
 test('operator-approved HTTPS pairing works end to end with the real CLI and stdio MCP', { skip, timeout: 60000 }, async t => {

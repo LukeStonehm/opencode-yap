@@ -66,7 +66,7 @@ You should see `work/site` in the reply. Once both sessions work, delete the tem
 
 ## Check for replies automatically
 
-By default, a watch checks one inbox every five minutes for eight hours. OpenCode calls the model only for unanswered questions, answers and blockers that arrived in the last hour. Older mail and informational messages stay in the inbox for you to read.
+By default, a watch checks one inbox every five minutes for eight hours. A watch can wake the model for unanswered questions, answers and blockers from the last hour. It also checks for current assignments, requests for changes, blockers, waits, review submissions and cancellations. Ordinary progress, verification and plain informational messages stay quiet. A wake contains message IDs only. Older mail stays in the inbox.
 
 On the computer running `QA`, replace `ses_QA` with its session ID:
 
@@ -158,6 +158,152 @@ Repeat the `pair` command. Once it prints `bound`, run:
 Add the `mcp.servers.yap` entry to OpenCode on the laptop. [Try the conversation](#try-a-conversation) to check both directions.
 
 After you confirm the reply, remove `outbox/<id>.sealed` under the broker's data directory. The download expires after an hour. The grant stays valid until you revoke or replace it. To turn off grant downloads, restart the gateway without `--pairing`.
+
+## Coordinate work privately
+
+Work tracking is optional. On the broker, choose one existing member as the
+workspace's point of contact:
+
+```sh
+./bin/yap.mjs coordinator work/site Lead
+```
+
+Only `Lead` can assign, reassign, request changes, verify or cancel work. A
+specialist can report on their own assignments and message anyone in the
+workspace. Ordinary messages never create work. An assignment records a request;
+it gives the recipient no new permissions to act.
+
+Ask `Lead` **"What's blocked, who are we waiting for, and when did they last
+report?"** The coordinator can answer from the last saved updates without
+waking anyone. In Code Mode:
+
+```js
+return await tools.yap.who({ work: { openOnly: true } })
+```
+
+`who({work:{}})` returns the coordinator, roster, work and recent activity.
+The coordinator sees the whole workspace; specialists see their own assignments.
+Use `work: {id: 42}` for a single item. Work and activity have independent
+25-row pages, newest IDs first. Pass `nextBefore` as `work.before` and
+`nextActivityBefore` as `work.activityBefore` when non-null. Omit `openOnly`
+to include closed items. A regular `who({})` still returns the original roster.
+
+### Example handover
+
+In `Lead`, send a private note with an explicitly shared assignment:
+
+```js
+return await tools.yap.send({
+  to: "QA", key: "draft:7:assign", text: "Use the approved test environment.",
+  work: {
+    action: "assign", title: "Verify draft persistence",
+    link: "https://github.com/example/site/issues/7", next: "Reopen the saved draft"
+  }
+})
+```
+
+`QA` sees the assignment in its normal inbox. `work.id` is the first message
+ID. Before acting, check the current record with `who` because the inbox and
+`thread` show the snapshot **at the time each message was sent**. For example,
+if the returned work ID was 42, `QA` could report a blocker:
+
+```js
+return await tools.yap.send({
+  to: "Lead", key: "draft:7:access", text: "I checked the test setup.",
+  work: {
+    action: "update", id: 42, version: 1, state: "blocked",
+    waitingOn: "Test account approval", next: "Run the sign-in check"
+  }
+})
+```
+
+Use the current `id` and `version` for every change, a fresh `key` for each
+send, and the same key and payload when retrying. Keep the default `info`
+kind. A stale version rejects the whole send. `replyTo` is optional and still
+requires an incoming message from the other participant.
+
+| Who sends to whom | `work` fields in addition to `id` and `version` |
+| --- | --- |
+| Specialist → coordinator | `action: "update"`, `state`, `next`; include `waitingOn` for `blocked` or `awaiting_reply`, and `evidence` for `ready_for_review`. Use `in_progress` for ordinary progress. |
+| Coordinator → current specialist | `action: "verify"` closes a submitted review. `action: "request_changes"` with `next` returns it to `in_progress`. |
+| Coordinator → new specialist | `action: "reassign"` with `next` starts a new assignment on the same record. The previous specialist gets a separate notice. |
+| Coordinator → current specialist | `action: "cancel"` closes unfinished work. |
+
+For example, after submitting evidence, `QA` waits for `Lead` to check it.
+A reply, acknowledgement, timeout or loss of contact can never verify or
+reassign work. If `Lead` is offline the broker keeps mail and assignments.
+Only a local operator can switch coordinators:
+`./bin/yap.mjs coordinator work/site NewLead --replace`.
+Resolve the incoming coordinator's own open assignments first.
+If the coordinator's grant is lost or revoked, appoint a different member
+with no open assignments (grant a new alias if needed). For open work, the
+broker sends the incoming coordinator one `handoff` notice. The new coordinator
+sees shared records; existing threads stay with their participants. A
+`reassigned` notice alerts the previous specialist when their work moves.
+Both notices are eligible for the normal watch. Revoking a specialist still
+allows the coordinator to verify submitted evidence, cancel existing work or
+move it to another member without restoring the revoked grant.
+
+**What is shared:** the title, optional HTTPS link, next action, waiting reason,
+evidence and work events are visible to the coordinator and authorised
+workspace viewers. Use short summaries without secrets. `text` and `topic`
+stay in the two-person conversation. An optional `focus` on `status` shares
+a short description with the workspace and viewers; omit it to keep the last
+focus or send `focus: ""` to clear it. The existing `detail` is visible to
+workspace members via `who`, never to viewers.
+
+Several independent assignments can reference one external issue. Links are
+plain data. Yap makes no GitHub requests and never changes the human assignee,
+issue state or review workflow.
+
+## View a workspace
+
+On the broker, issue a separate read-only grant for each device and workspace.
+For a viewer on the same computer:
+
+```sh
+./bin/yap.mjs viewer work/site desk --out "$HOME/.yap-grants/desk-view.yap"
+./bin/yap.mjs viewer personal/game desk --out "$HOME/.yap-grants/game-view.yap"
+./bin/yap.mjs overview "$HOME/.yap-grants/desk-view.yap"
+```
+
+For a remote device, include `--url https://10.42.0.10:17437` when issuing
+the grant. Use the [private HTTPS gateway](#connect-a-second-computer), transfer
+the viewer file privately (mode `0600`), and set `NODE_EXTRA_CA_CERTS` to the
+verified certificate when running `overview`. The file fixes the destination.
+Keep it separate from member grants. To rotate it, issue another file with
+`--rotate`. To revoke only that viewer, run
+`./bin/yap.mjs revoke-viewer work/site desk` on the broker.
+
+`overview` prints JSON. Pass `--before <nextBefore>` or
+`--activity-before <nextActivityBefore>` for older pages. For a native
+**Overview / Work / Activity** view, follow the [optional Desktop plugin
+setup](desktop/README.md) on the viewing computer only. List the workspaces
+you want in the selector, each with its own viewer file. Opening Yap or
+selecting a workspace loads its data automatically. Switching back shows
+that workspace's last view from memory while the new data loads. Press
+**Refresh** for an immediate update. **Auto-refresh every minute** repeats
+the check only while the Yap tab is visible and stops when you close it.
+After an update, [reload the plugin](desktop/README.md#reload-after-an-update)
+and check the version in **Settings → Extensions → Plugins**.
+The panel runs the local CLI, so the same certificate checks and redirect
+policy apply. It never uses an agent grant, sends mail, acknowledges messages,
+installs watches or calls a model. Closing Desktop leaves the broker and
+independent watches running.
+
+- **Availability** is the saved status (initially `available`). **Last contact**
+  includes automated inbox checks. Neither proves a session or watch is running.
+- **Pending** counts unacknowledged incoming messages. **Unanswered** counts
+  incoming questions without an explicit answer, even after acknowledgement.
+- **Last blocker** is when the member last sent a blocker or reported blocked
+  work. Check the latest work record for the current state. A watch's status
+  is unknown to the broker.
+
+Upgrade the broker and gateway before using these features, and update the
+participating adapters to send work. The broker adds tables when it starts;
+existing grants, threads, retry keys and acknowledgements are retained.
+Previously generated watches keep their original rules. To receive work
+notifications, replace them explicitly with newly generated definitions.
 
 ## Manage access and message history
 

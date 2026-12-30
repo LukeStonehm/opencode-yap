@@ -142,6 +142,109 @@ test('seven quiet watches: 672 real MCP checks over eight simulated hours, zero 
   assert.deepEqual((await sessions[1].client.call('inbox')).messages.map(m => m.id), [note.id]);
 });
 
+test('work handoff: private snapshots, bounded ID-only wakes and quiet coordinator reads', { timeout: 45_000 }, async t => {
+  const { cli, grant, bind, connect, watch } = await lab(t);
+  bind('Mini', 'ses_lead', grant(work, 'Lead', 'Mini'));
+  bind('Desk', 'ses_qa', grant(work, 'QA', 'Desk'));
+  bind('Desk', 'ses_peer', grant(work, 'Peer', 'Desk'));
+  bind('Mini', 'ses_other', grant(personal, 'Lead', 'Mini'));
+  for (const workspace of [work, personal]) {
+    assert.equal(cli('Mini', 'coordinator', workspace, 'Lead'), 0);
+  }
+  const [mini, desk] = await Promise.all([connect('Mini'), connect('Desk')]);
+  const lead = mini('ses_lead');
+  const qa = desk('ses_qa');
+  const overview = client => client.call('who', { work: {} });
+
+  function watcher(client, host, session) {
+    const { action, state } = watch(host, session);
+    const AsyncFunction = (async () => {}).constructor;
+    const run = new AsyncFunction('input', 'tools', action.code);
+    const input = { args: action.args, state, runs: 0 };
+    return async expected => {
+      const now = Date.now();
+      const requests = [];
+      const inbox = async args => {
+        requests.push(args);
+        return client.call('inbox', args);
+      };
+      const result = await run({ ...input, now }, { yap: { inbox } });
+      assert.deepEqual(requests, [{ summary: true, after: input.state.after, limit: 25, wakeSince: now - 3_600_000 }]);
+      assert.equal(result?.done, undefined);
+      assert.deepEqual(result?.send, expected === undefined ? undefined : { prompt: `Yap inbox IDs: ${expected}` });
+      if (result?.state) input.state = result.state;
+      input.runs++;
+    };
+  }
+  const tickQA = watcher(qa, 'Desk', 'ses_qa');
+  const tickLead = watcher(lead, 'Mini', 'ses_lead');
+  await qa.call('status', { state: 'busy' });
+  await lead.call('send', { to: 'QA', text: 'private-note' });
+  const assign = {
+    to: 'QA', key: 'assign:1', text: 'private-body',
+    work: { action: 'assign', title: 'private-title', next: 'private-step', link: 'https://example.org/private-link' },
+  };
+  const assigned = await lead.call('send', assign);
+  assert.deepEqual(await lead.call('send', assign), { ...assigned, duplicate: true });
+  const { id } = assigned.work;
+  assert.equal(assigned.work.state, 'assigned');
+  assert.equal(assigned.work.version, 1);
+  assert.equal(assigned.work.assignee, 'QA');
+  assert.equal(assigned.work.link, assign.work.link);
+  await tickQA();
+  await qa.call('status', { state: 'available' });
+  await tickQA(assigned.id);
+  await tickQA();
+  assert.deepEqual((await qa.call('inbox')).messages.at(-1).work, assigned.work);
+  assert.deepEqual((await overview(qa)).work, [assigned.work]);
+
+  const update = {
+    to: 'Lead', key: 'progress:1', text: 'private-progress',
+    work: { action: 'update', id, version: 1, state: 'in_progress', next: 'private-check' },
+  };
+  const progress = await qa.call('send', update);
+  assert.equal(progress.work.version, 2);
+  assert.equal(progress.work.state, 'in_progress');
+  await tickLead();
+  assert.deepEqual((await overview(lead)).work, [progress.work]);
+  await tickQA();
+
+  const ready = await qa.call('send', {
+    ...update, key: 'ready:1', text: 'private-report',
+    work: { ...update.work, version: 2, state: 'ready_for_review', next: 'private-review', evidence: 'private-result' },
+  });
+  assert.equal(ready.work.version, 3);
+  assert.equal(ready.work.state, 'ready_for_review');
+  await tickLead(ready.id);
+  await tickLead();
+  for (const client of [lead, qa]) {
+    const summary = await client.call('inbox', { summary: true });
+    assert.ok(summary.messages.length);
+    assert.doesNotMatch(JSON.stringify(summary), /private-/);
+  }
+  const board = await overview(lead);
+  assert.equal(board.coordinator, 'Lead');
+  assert.deepEqual(board.work, [ready.work]);
+  assert.deepEqual(board.activity.map(event => event.state), ['ready_for_review', 'in_progress', 'assigned']);
+  assert.doesNotMatch(JSON.stringify(board), /private-(body|progress|report)/);
+  for (const outsider of [desk('ses_peer'), mini('ses_other')]) {
+    const hidden = await overview(outsider);
+    assert.deepEqual(hidden.work, []);
+    assert.deepEqual(hidden.activity, []);
+    assert.doesNotMatch(JSON.stringify(hidden), /private-/);
+    await outsider.denied('thread', { id: ready.id });
+  }
+  const history = await lead.call('thread', { id: ready.id });
+  assert.deepEqual(history.messages.find(m => m.id === ready.id).work, ready.work);
+  const verified = await lead.call('send', {
+    to: 'QA', key: 'verify:1', text: 'private-verdict', work: { action: 'verify', id, version: 3 },
+  });
+  assert.equal(verified.work.state, 'verified');
+  assert.equal(verified.work.version, 4);
+  assert.deepEqual((await qa.call('inbox')).messages.at(-1).work, verified.work);
+  await tickQA();
+});
+
 test('running adapters recover after broker downtime without losing or duplicating mail', { timeout: 30_000 }, async t => {
   const { grant, bind, connect, outage } = await lab(t);
   bind('Mini', 'ses_a', grant(work, 'Lead', 'Mini'));

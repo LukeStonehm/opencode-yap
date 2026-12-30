@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { parseAddress, parseInput, YapError } from './protocol.mjs';
+import { overviewSchema, parseAddress, parseInput, viewerAddress, YapError } from './protocol.mjs';
+import { coordinator, eventSnapshot, recordWork, setCoordinator, workReport, workSchema, workWake } from './work.mjs';
 
 const digest = token => createHash('sha256').update(token).digest();
 const profile = 'alias, server, state, detail, seenAt';
@@ -39,7 +40,33 @@ const schema = `
   CREATE INDEX IF NOT EXISTS inbox ON messages(workspace, recipient, id);
   CREATE INDEX IF NOT EXISTS threads ON messages(workspace, threadId, id);
   CREATE UNIQUE INDEX IF NOT EXISTS answers ON messages(workspace, replyTo) WHERE kind = 'answer';
+  CREATE INDEX IF NOT EXISTS blockers ON messages(workspace, sender, createdAt) WHERE kind = 'blocker';
+  CREATE TABLE IF NOT EXISTS viewers (
+    workspace TEXT NOT NULL,
+    device TEXT NOT NULL,
+    tokenHash BLOB NOT NULL UNIQUE,
+    PRIMARY KEY (workspace, device)
+  ) STRICT;
+  ${workSchema}
 `;
+
+function checkViewer(fields) {
+  if (!viewerAddress.safeParse(fields).success) throw new YapError('INVALID', 'Invalid viewer workspace or device.');
+}
+
+// Deliberately exclude free-text status details, subjects, bodies and thread
+// identifiers. Acknowledgement and answering are independent operations.
+const metrics = `
+  (SELECT count(*) FROM messages m WHERE m.workspace = p.workspace AND m.recipient = p.alias
+    AND m.id > p.ack) AS pending,
+  (SELECT count(*) FROM messages m WHERE m.workspace = p.workspace AND m.recipient = p.alias
+    AND m.kind = 'question' AND NOT EXISTS (SELECT 1 FROM messages r
+      WHERE r.workspace = m.workspace AND r.replyTo = m.id AND r.kind = 'answer')) AS unanswered,
+  (SELECT max(createdAt) FROM (
+    SELECT createdAt FROM messages WHERE workspace = p.workspace AND sender = p.alias AND kind = 'blocker'
+    UNION ALL SELECT updatedAt FROM work_history
+      WHERE workspace = p.workspace AND actor = p.alias AND state = 'blocked'
+  )) AS lastBlockerAt`;
 
 export class Mailbox {
   #db;
@@ -62,8 +89,8 @@ export class Mailbox {
   }
 
   // Lock before authentication and any read/check/write sequence, even across processes.
-  #transaction(work) {
-    this.#db.exec('BEGIN IMMEDIATE');
+  #transaction(work, readOnly = false) {
+    this.#db.exec(readOnly ? 'BEGIN' : 'BEGIN IMMEDIATE');
     try {
       const result = work();
       this.#db.exec('COMMIT');
@@ -102,6 +129,59 @@ export class Mailbox {
     return { revoked: changes > 0 };
   }
 
+  setCoordinator({ workspace, alias, replace }) {
+    parseAddress({ workspace, alias });
+    return this.#transaction(() => setCoordinator(this.#db, { workspace, alias, replace }, this.#now()));
+  }
+
+  issueViewer({ workspace, device, rotate = false }, persist) {
+    checkViewer({ workspace, device });
+    if (typeof rotate !== 'boolean') throw new YapError('INVALID', 'Invalid rotation flag.');
+    const token = randomBytes(32).toString('base64url');
+    return this.#transaction(() => {
+      const { changes } = this.#db.prepare(`
+        INSERT INTO viewers(workspace, device, tokenHash) VALUES (?, ?, ?)
+        ON CONFLICT(workspace, device) DO UPDATE SET tokenHash = excluded.tokenHash WHERE ?
+      `).run(workspace, device, digest(token), Number(rotate));
+      if (!changes) throw new YapError('CONFLICT', 'Device already exists. Rotate its viewer grant explicitly.');
+      const grant = { workspace, device, token };
+      persist?.(grant);
+      return grant;
+    });
+  }
+
+  revokeViewer({ workspace, device }) {
+    checkViewer({ workspace, device });
+    const { changes } = this.#db.prepare('DELETE FROM viewers WHERE workspace = ? AND device = ?')
+      .run(workspace, device);
+    return { revoked: changes > 0 };
+  }
+
+  #report(workspace, query, caller) {
+    const lead = coordinator(this.#db, workspace);
+    const specialist = caller && caller !== lead ? caller : null;
+    const agents = this.#db.prepare(`
+      SELECT p.alias, p.state, p.seenAt, coalesce(f.focus, '') AS focus, f.focusAt
+             ${specialist ? '' : `, ${metrics}`}
+      FROM members p LEFT JOIN focus f USING (workspace, alias)
+      WHERE p.workspace = ? AND p.tokenHash IS NOT NULL ORDER BY p.alias
+    `).all(workspace).map(row => ({ ...row }));
+    return { workspace, coordinator: lead, agents, ...workReport(this.#db, workspace, query, specialist) };
+  }
+
+  // A viewer is never a member. Use a single read snapshot for authentication
+  // and reporting so even repeated refreshes cannot affect member presence.
+  overview(token, args = {}) {
+    if (typeof token !== 'string' || !token) throw new YapError('UNAUTHORIZED', 'Invalid viewer grant.');
+    return this.#transaction(() => {
+      const viewer = this.#db.prepare('SELECT workspace FROM viewers WHERE tokenHash = ?').get(digest(token));
+      if (!viewer) throw new YapError('UNAUTHORIZED', 'Invalid viewer grant.');
+      const query = overviewSchema.safeParse(args);
+      if (!query.success) throw new YapError('INVALID', 'Invalid overview arguments.');
+      return this.#report(viewer.workspace, query.data);
+    }, true);
+  }
+
   call(token, tool, args = {}) {
     if (typeof token !== 'string' || !token) throw new YapError('UNAUTHORIZED', 'Invalid grant.');
     return this.#transaction(() => {
@@ -119,6 +199,7 @@ export class Mailbox {
       }
       switch (tool) {
         case 'who': {
+          if (input.work) return { self: alias, ...this.#report(workspace, input.work, alias) };
           const agents = this.#db.prepare(`
             SELECT ${profile} FROM members
             WHERE workspace = ? AND tokenHash IS NOT NULL ORDER BY alias
@@ -126,6 +207,10 @@ export class Mailbox {
           return { workspace, self: alias, agents };
         }
         case 'status':
+          if (input.focus !== undefined) {
+            this.#db.prepare(`INSERT OR REPLACE INTO focus(workspace, alias, focus, focusAt) VALUES (?, ?, ?, ?)`)
+              .run(workspace, alias, input.focus, now);
+          }
           return { ...this.#db.prepare(`
             UPDATE members SET state = ?, detail = ? WHERE workspace = ? AND alias = ?
             RETURNING ${profile}
@@ -142,27 +227,37 @@ export class Mailbox {
     });
   }
 
-  #send({ workspace, alias, server }, { to, kind, text, topic, replyTo = null, key = null }, now) {
+  #send(member, { to, kind, text, topic, replyTo = null, key = null, work }, now) {
+    const { workspace, alias, server } = member;
     if (to === alias) throw new YapError('INVALID', 'Cannot send to yourself.');
+    if (work && (!key || kind !== 'info')) {
+      throw new YapError('INVALID', 'Structured work requires a retry key and kind info.');
+    }
     // A lost receipt remains recoverable even if the recipient has since left.
     if (key !== null) {
       const prior = this.#db.prepare(`
-        SELECT id, threadId, recipient, kind, text, topic, replyTo FROM messages
+        SELECT id, threadId, recipient, kind, text, topic, replyTo, e.request
+        FROM messages LEFT JOIN work_events e ON e.messageId = messages.id
         WHERE workspace = ? AND sender = ? AND retryKey = ?
       `).get(workspace, alias, key);
       if (prior) {
         if (prior.recipient !== to || prior.kind !== kind || prior.text !== text ||
-            prior.topic !== topic || prior.replyTo !== replyTo) {
+            prior.topic !== topic || prior.replyTo !== replyTo || prior.request !== (work ? JSON.stringify(work) : null)) {
           throw new YapError('CONFLICT', 'Retry key already used for a different message.');
         }
-        return { id: prior.id, threadId: prior.threadId, duplicate: true };
+        const receipt = { id: prior.id, threadId: prior.threadId, duplicate: true };
+        if (work) receipt.work = eventSnapshot(this.#db, workspace, prior.id);
+        return receipt;
       }
     }
 
+    // A coordinator may close existing work after revocation. recordWork
+    // still checks the role, recipient, version and transition atomically.
+    const closing = work?.action === 'cancel' || work?.action === 'verify';
     const target = this.#db.prepare(`
-      SELECT 1 FROM members WHERE workspace = ? AND alias = ? AND tokenHash IS NOT NULL
+      SELECT tokenHash IS NOT NULL AS enabled FROM members WHERE workspace = ? AND alias = ?
     `).get(workspace, to);
-    if (!target) throw new YapError('NOT_FOUND', 'Recipient not found.');
+    if (!target || (!target.enabled && !closing)) throw new YapError('NOT_FOUND', 'Recipient not found.');
 
     let parent;
     if (replyTo !== null) {
@@ -185,6 +280,7 @@ export class Mailbox {
                             createdAt, retryKey, replyTo, rootId)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id, threadId
     `).get(workspace, alias, server, to, kind, text, topic, now, key, replyTo, parent?.threadId ?? null);
+    if (work) result.work = recordWork(this.#db, member, to, result.id, work, now);
     return { ...result, duplicate: false };
   }
 
@@ -197,11 +293,15 @@ export class Mailbox {
       }
       // Filter before pagination. A question answered between ticks needs no wake,
       // even when earlier incoming mail still prevents a cumulative acknowledgement.
-      const actionable = `${filter} AND kind <> 'info' AND createdAt >= ? AND NOT EXISTS (
+      const actionable = `${filter} AND createdAt >= ?
+      AND (kind IN ('question', 'answer', 'blocker') OR ${workWake}) AND NOT EXISTS (
         SELECT 1 FROM messages AS reply
         WHERE reply.workspace = messages.workspace AND reply.replyTo = messages.id AND reply.kind = 'answer'
       )`;
       const page = this.#page(actionable, [workspace, alias, wakeSince], start, limit, true);
+      for (const message of page.messages) {
+        if (message.kind === 'info') message.workWake = true;
+      }
       if (!page.hasMore) {
         const last = this.#db.prepare(`SELECT max(id) AS id FROM messages WHERE ${filter}`).get(workspace, alias);
         page.through = Math.max(page.through, last.id ?? 0);
@@ -236,10 +336,14 @@ export class Mailbox {
   #page(filter, params, after, limit, summary = false) {
     const rows = this.#db.prepare(`
       SELECT id, threadId, sender AS "from", fromServer, recipient AS "to", kind,
-             createdAt, replyTo ${summary ? '' : ', text, topic'}
+             createdAt, replyTo ${summary ? '' : `, text, topic,
+               EXISTS (SELECT 1 FROM work_events WHERE messageId = messages.id) AS hasWork`}
       FROM messages WHERE ${filter} AND id > ? ORDER BY id LIMIT ?
     `).all(...params, after, limit + 1);
-    const messages = rows.slice(0, limit).map(row => ({ ...row }));
+    const messages = rows.slice(0, limit).map(({ hasWork, ...row }) => {
+      if (hasWork) row.work = eventSnapshot(this.#db, params[0], row.id);
+      return row;
+    });
     return { messages, through: messages.at(-1)?.id ?? after, hasMore: rows.length > limit };
   }
 }

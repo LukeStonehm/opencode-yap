@@ -6,7 +6,8 @@ import { once } from 'node:events';
 import { Bindings, homePath, privateFile, readGrant, validateSession } from '../src/bindings.mjs';
 import { writeNew } from '../src/files.mjs';
 import { createBroker, DEFAULT_PORT, DEFAULT_URL } from '../src/gateway.mjs';
-import { parseAddress, YapError } from '../src/protocol.mjs';
+import { parseAddress, viewerAddress, YapError } from '../src/protocol.mjs';
+import { issueViewerFile, overview } from '../src/viewer.mjs';
 
 const help = `Yap · private messages for named OpenCode sessions
 
@@ -17,6 +18,14 @@ Broker host:
   yap grant <workspace> <alias> --server <name> (--out <new-file> | --seal) [--rotate]
   yap seal <workspace> <alias> --server <name> --grant <private-file>
   yap revoke <workspace> <alias>
+  yap coordinator <workspace> <alias> [--replace]
+  yap viewer <workspace> <device> --out <new-file> [--url <origin>] [--rotate]
+  yap revoke-viewer <workspace> <device>
+
+Read-only viewer:
+  yap overview <viewer-file> [--before <id>] [--activity-before <id>]
+  Viewer files store the broker origin (default ${DEFAULT_URL}).
+  Overview prints JSON and exits 2 if the broker rejects the viewer grant.
 
 Each participating host:
   yap config [--ca <pem>]             Print a local OpenCode MCP config fragment
@@ -44,6 +53,10 @@ const commands = {
   grant: [2, { server: string, out: string, seal: flag, rotate: flag }],
   seal: [2, { server: string, grant: string }],
   revoke: [2, {}],
+  coordinator: [2, { replace: flag }],
+  viewer: [2, { out: string, url: string, rotate: flag }],
+  'revoke-viewer': [2, {}],
+  overview: [1, { before: string, 'activity-before': string }],
   config: [0, { ca: string }],
   bind: [2, { url: string, replace: flag }],
   pair: [3, { server: string, url: string, replace: flag }],
@@ -66,6 +79,12 @@ function parse(command, args) {
 function number(value, max = Number.MAX_SAFE_INTEGER) {
   if (!/^\d+$/.test(value) || Number(value) > max) throw new YapError('INVALID', 'Invalid numeric option.');
   return Number(value);
+}
+
+function cursor(value) {
+  const id = number(value);
+  if (!id) throw new YapError('INVALID', 'Expected a positive cursor ID.');
+  return id;
 }
 
 function print(value) { process.stdout.write(`${JSON.stringify(value)}\n`); }
@@ -108,6 +127,17 @@ async function broker(command, a, b, options) {
       return print({ ...member, written: true });
     }
     if (command === 'revoke') return print(mailbox.revoke(parseAddress({ workspace: a, alias: b })));
+    if (command === 'coordinator') {
+      const member = parseAddress({ workspace: a, alias: b });
+      return print(mailbox.setCoordinator({ ...member, replace: options.replace ?? false }));
+    }
+    if (command === 'viewer' || command === 'revoke-viewer') {
+      const viewer = viewerAddress.safeParse({ workspace: a, device: b });
+      if (!viewer.success) throw new YapError('INVALID', 'Use a lowercase workspace path and a simple device name.');
+      if (command === 'revoke-viewer') return print(mailbox.revokeViewer(viewer.data));
+      issueViewerFile(mailbox, viewer.data, options);
+      return print({ ...viewer.data, written: true });
+    }
     const port = number(options.port ?? DEFAULT_PORT, 65535);
     await listen(createBroker(mailbox), '127.0.0.1', port, 'http');
   } finally {
@@ -138,7 +168,15 @@ async function main([command, ...args]) {
     if (!values.grant) throw new YapError('INVALID', 'Specify an existing private grant with --grant.');
     return print(seal(home, member, await publicInput(), save => save(readGrant(values.grant))));
   }
-  if (['serve', 'grant', 'revoke'].includes(command)) return broker(command, a, b, values);
+  if (['serve', 'grant', 'revoke', 'coordinator', 'viewer', 'revoke-viewer'].includes(command)) {
+    return broker(command, a, b, values);
+  }
+  if (command === 'overview') {
+    const page = {};
+    if (values.before !== undefined) page.before = cursor(values.before);
+    if (values['activity-before'] !== undefined) page.activityBefore = cursor(values['activity-before']);
+    return print(await overview(a, page));
+  }
 
   const routes = new Bindings(home);
   if (command === 'mcp') {
@@ -181,5 +219,5 @@ main(process.argv.slice(2)).catch((error) => {
   const detail = error instanceof YapError ? `${error.code}: ${error.message}`
     : reasons[error.code] ?? 'Command failed. Check installation and local configuration.';
   process.stderr.write(`yap: ${detail}\n`);
-  process.exitCode = 1;
+  process.exitCode = process.argv[2] === 'overview' && error instanceof YapError && error.code === 'UNAUTHORIZED' ? 2 : 1;
 });

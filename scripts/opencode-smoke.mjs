@@ -209,6 +209,53 @@ try {
   assert.equal(resumed.state.after, c.id);
   assert.deepEqual(resumed.state.threads, [q.id, b.id, c.id]);
   await back.tick();
+  box.setCoordinator({ workspace: work, alias: 'Lead' });
+  const assigned = await lead.run('send(input.args)', {
+    to: 'QA', key: 'assign', text: 'private-text assignment',
+    work: { action: 'assign', title: 'private-text title', next: 'private-text next' },
+  });
+  assert.equal(assigned.work.state, 'assigned');
+  const { id } = assigned.work;
+  assert.equal((await back.tick(assigned.id)).state.after, assigned.id);
+  await back.tick();
+  assert.deepEqual((await back.run('inbox({})')).messages.at(-1).work, assigned.work);
+  const progress = await back.run('send(input.args)', {
+    to: 'Lead', key: 'progress', text: 'private-text progress',
+    work: { action: 'update', id, version: 1, state: 'in_progress', next: 'private-text check' },
+  });
+  assert.equal(progress.work.state, 'in_progress');
+  await lead.tick();
+  const beforeReads = calls.length;
+  for (let i = 0; i < 2; i++) {
+    const board = await lead.run('who({work:{}})');
+    assert.equal(board.coordinator, 'Lead');
+    assert.deepEqual(board.work, [progress.work]);
+  }
+  await back.tick();
+  assert.equal(calls.length, beforeReads);
+  const ready = await back.run('send(input.args)', {
+    to: 'Lead', key: 'ready', text: 'private-text ready',
+    work: {
+      action: 'update', id, version: 2, state: 'ready_for_review',
+      next: 'private-text review', evidence: 'private-text evidence',
+    },
+  });
+  assert.equal((await lead.tick(ready.id)).state.after, ready.id);
+  await lead.tick();
+  const board = await lead.run('who({work:{}})');
+  assert.deepEqual(board.work, [ready.work]);
+  assert.equal(board.work[0].evidence, 'private-text evidence');
+  const other = await personal.run('who({work:{}})');
+  assert.deepEqual(other.work, []);
+  assert.doesNotMatch(JSON.stringify(other), /private-text/);
+  await personal.tick();
+  const verified = await lead.run('send(input.args)', {
+    to: 'QA', key: 'verify', text: 'private-text verified', work: { action: 'verify', id, version: 3 },
+  });
+  assert.equal(verified.work.state, 'verified');
+  assert.deepEqual((await back.run('inbox({})')).messages.at(-1).work, verified.work);
+  await back.tick();
+
   await back.run('status({state:"stopped"})');
   await lead.run('send({to:"QA",kind:"blocker",text:"Stay asleep"})');
   // Making a specialist available again cannot revive the previous mission.
@@ -217,9 +264,9 @@ try {
   assert.equal((await back.run('inbox({})')).messages.at(-1).text, 'Stay asleep');
   box.revoke({ workspace: work, alias: 'Lead' });
   assert.equal((await lead.tick()).status, 'done');
-  assert.equal(calls.length, 3);
-  console.log('Passed: live timer, project isolation, reply, quiet repeats, offline recovery, batching, stop and revoke.');
-  console.log('Exactly 3 IDs-only notices reached a local fixed-response fixture. No real model was used.');
+  assert.equal(calls.length, 5);
+  console.log('Passed: live timer, project isolation, reply, quiet repeats, offline recovery, batching, work handoff, quiet reads, stop and revoke.');
+  console.log('Exactly 5 IDs-only notices reached a local fixed-response fixture. No real model was used.');
 } finally {
   await Promise.allSettled(stop.map(close => close()));
   for (const server of [broker, responder]) { server.close(); server.closeAllConnections(); }

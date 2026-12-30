@@ -46,13 +46,18 @@ async function readBody(req) {
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw invalid(); }
 }
 
-// The loopback broker and the private HTTPS listener share the same five routes,
-// size limits and error format. No client-controlled URL reaches the forwarder.
+// Overview is a viewer route only. Keep it out of the member tool schemas.
+function isEndpoint(name) {
+  return name === 'overview' || Object.hasOwn(inputs, name);
+}
+
+// The loopback broker and private HTTPS listener share routes and size limits.
+// No client-controlled URL reaches the forwarder.
 export function apiHandler(dispatch) {
   return async (req, res) => {
     try {
       const tool = /^\/v1\/([a-z]+)$/.exec(req.url)?.[1];
-      if (req.method !== 'POST' || !Object.hasOwn(inputs, tool)) {
+      if (req.method !== 'POST' || !isEndpoint(tool)) {
         throw new YapError('NOT_FOUND', 'Unknown endpoint.');
       }
       const token = /^Bearer ([A-Za-z0-9_-]{32,256})$/.exec(req.headers.authorization)?.[1];
@@ -72,12 +77,13 @@ export function apiHandler(dispatch) {
 }
 
 export function createBroker(mailbox) {
-  return createServer(serverOptions, apiHandler((token, tool, args) => mailbox.call(token, tool, args)));
+  return createServer(serverOptions, apiHandler((token, tool, args) =>
+    tool === 'overview' ? mailbox.overview(token, args) : mailbox.call(token, tool, args)));
 }
 
 // Only a local operator can set the broker URL. Never follow redirects with a grant.
 export async function request({ url, token }, tool, args, { signal } = {}) {
-  if (!Object.hasOwn(inputs, tool)) throw new YapError('NOT_FOUND', 'Unknown tool.');
+  if (!isEndpoint(tool)) throw new YapError('NOT_FOUND', 'Unknown endpoint.');
   const endpoint = `${brokerOrigin(url)}/v1/${tool}`;
   try {
     const res = await fetch(endpoint, {
@@ -89,7 +95,9 @@ export async function request({ url, token }, tool, args, { signal } = {}) {
     if (res.ok && result && typeof result === 'object' && !Array.isArray(result)) return result;
     const error = result?.error;
     if (error && Object.hasOwn(statuses, error.code) && statuses[error.code] === res.status &&
-        typeof error.message === 'string') throw new YapError(error.code, error.message);
+        typeof error.message === 'string') {
+      throw new YapError(error.code, error.message.includes(token) ? 'Yap request failed.' : error.message);
+    }
   } catch (error) {
     if (error instanceof YapError) throw error;
   }

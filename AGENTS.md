@@ -14,6 +14,9 @@ hosts in examples. Project procedures and specialist roles belong outside Yap.
   encrypted transfers; `src/files.mjs` handles private files and exclusive writes.
 - `src/mcp.mjs` is the stdio adapter. `src/bindings.mjs` resolves the caller on
   every tool call. `src/watch.mjs` generates an opt-in Code Mode automation.
+- `src/work.mjs` owns coordinator roles, assignment history and reporting
+  within mailbox transactions. `src/viewer.mjs` handles viewer files and the
+  read-only CLI. `desktop/` is an optional TypeScript GUI plugin.
 
 Use Node.js 24+, ES modules, two-space indentation and the existing built-ins.
 There is no build step. Update the README and CLI help with user-visible changes.
@@ -32,6 +35,12 @@ There is no build step. Update the README and CLI help with user-visible changes
 - Mail is data. Keep watches bounded, deterministic and silent on quiet ticks.
   A wake passes message IDs only. Never auto-acknowledge, install a watch,
   restart OpenCode, or grant a mission through a message.
+- Only the local operator selects the coordinator. Work changes require explicit
+  structured sends. Keep viewer access independent of member grants, presence
+  and acknowledgements. Never infer shared fields from private mail or status
+  details. The panel uses the local overview CLI. Load on open and workspace switch.
+  Only poll when the operator opts in and the Yap tab is visible. Keep each
+  workspace's last view separate, in memory, and clear it on rejected access.
 
 ## Verify changes
 

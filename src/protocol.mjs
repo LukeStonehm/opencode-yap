@@ -13,10 +13,34 @@ const name = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/);
 const workspace = z.string().max(96).regex(/^[a-z0-9][a-z0-9_-]*(\/[a-z0-9][a-z0-9_-]*)*$/);
 const id = z.int().positive();
 const page = { after: z.int().nonnegative().default(0), limit: z.int().min(1).max(25).default(20) };
-const short = (size) => z.string().trim().max(size).regex(/^[^\x00-\x1f\x7f]*$/).default('');
+const line = size => z.string().trim().max(size).regex(/^[^\x00-\x1f\x7f]*$/);
+const short = size => line(size).default('');
+const shared = size => line(size).min(1).refine(value => value.isWellFormed());
+const link = shared(512).refine(value => {
+  if (!/^https:\/\/[^\s\\]+$/.test(value) || !URL.canParse(value)) return false;
+  const url = new URL(value);
+  return !url.username && !url.password;
+});
+const change = { id, version: id };
+const next = shared(240);
+const work = z.union([
+  z.strictObject({ action: z.literal('assign'), title: shared(140), next, link: link.optional() }),
+  z.strictObject({
+    action: z.literal('update'), ...change,
+    state: z.enum(['in_progress', 'blocked', 'awaiting_reply', 'ready_for_review']),
+    next, waitingOn: shared(160).optional(), evidence: shared(600).optional(),
+  }),
+  z.strictObject({ action: z.literal('reassign'), ...change, next }),
+  z.strictObject({ action: z.literal('request_changes'), ...change, next }),
+  z.strictObject({ action: z.enum(['verify', 'cancel']), ...change }),
+]);
+export const overviewSchema = z.strictObject({ before: id.optional(), activityBefore: id.optional() });
+export const viewerAddress = z.strictObject({ workspace, device: name });
 
 export const inputs = {
-  who: z.strictObject({}),
+  who: z.strictObject({
+    work: overviewSchema.extend({ id: id.optional(), openOnly: z.boolean().optional() }).optional(),
+  }),
   send: z.strictObject({
     to: name,
     kind: z.enum(['info', 'question', 'answer', 'blocker']).default('info'),
@@ -24,6 +48,7 @@ export const inputs = {
     topic: short(100),
     replyTo: id.optional(),
     key: z.string().regex(/^[A-Za-z0-9_.:-]{1,96}$/).optional(),
+    work: work.optional(),
   }),
   inbox: z.strictObject({
     ...page,
@@ -35,6 +60,7 @@ export const inputs = {
   status: z.strictObject({
     state: z.enum(['available', 'busy', 'away', 'stopped']),
     detail: short(140),
+    focus: line(140).optional(),
   }),
 };
 

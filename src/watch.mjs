@@ -20,10 +20,11 @@ if (!Number.isSafeInteger(page.through) || page.through <= after) return;
 
 const ids = new Set();
 const batch = new Set();
-for (const { id, threadId, to, kind, createdAt } of page.messages) {
+for (const { id, threadId, to, kind, createdAt, workWake } of page.messages) {
   if (!Number.isSafeInteger(id) || id <= after || id > page.through || to !== alias) continue;
   if (!Number.isSafeInteger(threadId) || threadId < 1 || threadId > id) continue;
-  if (!['question', 'answer', 'blocker'].includes(kind)) continue;
+  if (!['question', 'answer', 'blocker', 'handoff', 'reassigned'].includes(kind) &&
+      !(kind === 'info' && workWake === true)) continue;
   if (!Number.isSafeInteger(createdAt) || createdAt < wakeSince || createdAt > input.now + 60_000) continue;
 
   // Each thread gets two wakes in the last 512 thread batches, independent of other threads.
