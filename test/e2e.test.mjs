@@ -224,6 +224,8 @@ test('work handoff: private snapshots, bounded ID-only wakes and quiet coordinat
   }
   const board = await overview(lead);
   assert.equal(board.coordinator, 'Lead');
+  assert.equal(board.agents.find(a => a.alias === 'Lead').pending, 1);
+  assert.equal(board.agents.find(a => a.alias === 'QA').pending, 0);
   assert.deepEqual(board.work, [ready.work]);
   assert.deepEqual(board.activity.map(event => event.state), ['ready_for_review', 'in_progress', 'assigned']);
   assert.doesNotMatch(JSON.stringify(board), /private-(body|progress|report)/);
@@ -241,6 +243,7 @@ test('work handoff: private snapshots, bounded ID-only wakes and quiet coordinat
   });
   assert.equal(verified.work.state, 'verified');
   assert.equal(verified.work.version, 4);
+  assert.ok((await overview(lead)).agents.every(a => a.pending === 0));
   assert.deepEqual((await qa.call('inbox')).messages.at(-1).work, verified.work);
   await tickQA();
 });

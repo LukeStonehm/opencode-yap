@@ -71,8 +71,11 @@ panel only updates workspace data.
   is hidden or minimized, a request is running or a page change awaits your
   confirmation. Closing the Yap tab turns it off.
 - **Overview** separates reported availability from last contact. Automated
-  inbox checks count as contact. Watch status is unknown. Pending counts
-  unacknowledged mail; unanswered counts questions still awaiting answers.
+  inbox checks count as contact. Watch status is unknown. **Pending** counts
+  unacknowledged messages that still need attention, regardless of age.
+  Informational mail, progress reports, verified receipts and superseded
+  requests stay in the inbox without increasing the count. **Unanswered**
+  counts questions still awaiting an explicit answer, even if acknowledged.
 - **Work** lists assignments with their next steps and any outstanding needs.
   Choose **Details** for evidence and the plain-text link.
   **Activity** shows work events, newest first. To change

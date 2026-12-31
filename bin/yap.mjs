@@ -26,6 +26,8 @@ Read-only viewer:
   yap overview <viewer-file> [--before <id>] [--activity-before <id>]
   Viewer files store the broker origin (default ${DEFAULT_URL}).
   Overview prints JSON and exits 2 if the broker rejects the viewer grant.
+  Pending counts unacknowledged messages needing attention. Unanswered counts
+  questions without an explicit answer, even after acknowledgement.
 
 Each participating host:
   yap config [--ca <pem>]             Print a local OpenCode MCP config fragment

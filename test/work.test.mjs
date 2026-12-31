@@ -82,6 +82,76 @@ test('viewer authentication is separate, revocable and read-only, even across re
   assert.equal(overview(elsewhere).workspace, other);
 });
 
+test('six verified assignments leave no pending receipts without acknowledging or losing mail', t => {
+  const f = lab(t);
+  const { lead, qa, peer, member, call, send, set, report, restart } = f;
+  set('Lead');
+  const viewer = f.db.issueViewer(device).token;
+  const team = [['QA', qa], ['Peer', peer], ...['A', 'B', 'C', 'D'].map(alias => [alias, member(alias)])];
+  const check = (leadCount, teamCount) => {
+    const snapshot = f.db.overview(viewer);
+    const counts = agents => Object.fromEntries(agents.map(a => [a.alias, a.pending]));
+    const specialists = Object.fromEntries(team.map(([alias]) => [alias, teamCount]));
+    assert.deepEqual(counts(snapshot.agents), { Lead: leadCount, ...specialists });
+    assert.deepEqual(counts(report(lead, { openOnly: true }).agents), counts(snapshot.agents));
+    assert.ok(snapshot.agents.every(a => a.unanswered === 0));
+  };
+  const tasks = team.map(([alias, token]) => ({ alias, token, id: send(lead, alias, assign).id }));
+  check(0, 1);
+  for (const { token, id } of tasks) {
+    send(token, 'Lead', { action: 'update', id, version: 1, state: 'in_progress', next: 'Check draft' });
+  }
+  check(0, 0);
+  for (const { token, id } of tasks) {
+    send(token, 'Lead', { action: 'update', id, version: 2, state: 'ready_for_review',
+      next: 'Review', evidence: 'Draft saved' });
+  }
+  check(6, 0);
+  for (const { alias, id } of tasks) send(lead, alias, { action: 'verify', id, version: 3 });
+  restart();
+  check(0, 0);
+  assert.equal(f.db.overview(viewer).activity.length, 24);
+  for (const { token } of tasks) {
+    assert.deepEqual(call(token, 'inbox', wake).messages, []);
+    const inbox = call(token, 'inbox').messages;
+    assert.deepEqual(inbox.map(m => m.work.state), ['assigned', 'verified']);
+    assert.equal(inbox[1].text, 'private-body');
+  }
+  assert.equal(call(lead, 'inbox').messages.length, 12);
+});
+
+test('answering resolves just that question without skipping older mail or expiring pending items', t => {
+  const f = lab(t);
+  const { lead, qa, peer, member, call, send, set } = f;
+  set('Lead');
+  const viewer = f.db.issueViewer(device).token;
+  const counts = alias => {
+    const { pending, unanswered } = f.db.overview(viewer).agents.find(a => a.alias === alias);
+    return [pending, unanswered];
+  };
+  const foreign = member('Lead', other);
+  member('QA', other);
+  send(foreign, 'QA', undefined, { kind: 'question' });
+  const older = send(peer, 'QA', undefined, { kind: 'blocker' });
+  const question = send(lead, 'QA', undefined, { kind: 'question' });
+  send(qa, 'Lead', undefined, { replyTo: question.id }); // A plain reply isn't an answer.
+  assert.deepEqual(counts('QA'), [2, 1]);
+  assert.deepEqual(counts('Lead'), [0, 0]);
+  const answer = send(qa, 'Lead', undefined, { replyTo: question.id, kind: 'answer' });
+  assert.deepEqual(counts('QA'), [1, 0]);
+  assert.deepEqual(counts('Lead'), [1, 0]);
+  assert.deepEqual(call(qa, 'inbox', { ...wake, wakeSince: 3_600_100 }).messages, []);
+  assert.deepEqual(counts('QA'), [1, 0]);
+  assert.deepEqual(call(qa, 'inbox', wake).messages.map(m => m.id), [older.id]);
+  assert.deepEqual(call(qa, 'inbox').messages.map(m => m.id), [older.id, question.id]);
+  call(qa, 'inbox', { ackThrough: older.id });
+  call(lead, 'inbox', { ackThrough: answer.id });
+  assert.deepEqual(counts('QA'), [0, 0]);
+  assert.deepEqual(counts('Lead'), [0, 0]);
+  assert.equal(call(qa, 'inbox').messages[0].id, question.id);
+  assert.equal(call(qa, 'thread', { id: question.id }).messages.length, 3);
+});
+
 test('coordinator role, assignment snapshots, conflict rollback, review and terminal states', t => {
   const f = lab(t);
   const { lead, qa, peer, call, send, report, set, restart, member } = f;
@@ -109,6 +179,9 @@ test('coordinator role, assignment snapshots, conflict rollback, review and term
   ]) assert.throws(fail, error => ['INVALID', 'CONFLICT', 'NOT_FOUND'].includes(error.code));
   assert.deepEqual(snapshot(), before);
   const blocked = send(qa, 'Lead', update, { replyTo: first.id });
+  const pending = alias => snapshot().agents.find(a => a.alias === alias).pending;
+  assert.equal(pending('Lead'), 1);
+  assert.equal(pending('QA'), 0);
   assert.deepEqual(call(qa, 'thread', { id }).messages.map(m => m.work), [first.work, blocked.work]);
   assert.deepEqual(call(qa, 'inbox', wake).messages, []); // Superseded assignment
   const notices = call(lead, 'inbox', wake).messages;
@@ -126,6 +199,8 @@ test('coordinator role, assignment snapshots, conflict rollback, review and term
   send(qa, 'Lead', { ...ready, evidence: 'First run' });
   assert.throws(() => send(qa, 'Lead', { ...update, version: 3 }), { code: 'CONFLICT' });
   send(lead, 'QA', { action: 'request_changes', id, version: 3, next: 'Test offline' });
+  assert.equal(pending('Lead'), 0);
+  assert.equal(pending('QA'), 1);
   const check = send(qa, 'Lead', { ...ready, version: 4, evidence: 'Offline passed' });
   restart();
   const verified = send(lead, 'QA', { action: 'verify', id, version: check.work.version });
@@ -173,6 +248,22 @@ test('explicit reassignment and coordinator replacement never transfer mail or g
   assert.deepEqual(call(peer, 'inbox', wake).messages.map(m => m.id), [cancelled.id]);
 });
 
+test('reassigning back and forth leaves one current stop notice, even after a progress update', t => {
+  const { lead, peer, qa, send, set, call, report } = lab(t);
+  set('Lead');
+  const { id } = send(lead, 'QA', assign);
+  const move = (alias, version) => send(lead, alias, { action: 'reassign', id, version, next: 'Continue' });
+  move('Peer', 1);
+  move('QA', 2);
+  move('Peer', 3);
+  send(peer, 'Lead', { action: 'update', id, version: 4, state: 'in_progress', next: 'Checking' });
+  const notices = call(qa, 'inbox').messages.filter(m => m.kind === 'reassigned');
+  assert.equal(notices.length, 2);
+  assert.deepEqual(call(qa, 'inbox', wake).messages.map(m => m.id), [notices[1].id]);
+  assert.deepEqual(call(peer, 'inbox', wake).messages, []);
+  assert.deepEqual(report(lead).agents.map(a => [a.alias, a.pending]), [['Lead', 0], ['Peer', 0], ['QA', 1]]);
+});
+
 test('pending review follows the operator handoff; revoking a member does not strand their work', t => {
   const { db, lead, qa, peer, member, call, send, report, set } = lab(t);
   set('Lead');
@@ -186,6 +277,7 @@ test('pending review follows the operator handoff; revoking a member does not st
   set('Peer');
   assert.deepEqual(alerts(lead), []);
   assert.deepEqual(alerts(peer).map(m => m.kind), ['handoff']);
+  assert.deepEqual(report(peer).agents.map(a => [a.alias, a.pending]), [['Lead', 0], ['Peer', 1], ['QA', 1]]);
   assert.doesNotMatch(JSON.stringify(call(peer, 'inbox')), /private-|Example passed/);
   assert.equal(report(peer, { id }).work[0].evidence, 'Example passed');
   db.revoke({ workspace, alias: 'Peer' });
@@ -196,8 +288,13 @@ test('pending review follows the operator handoff; revoking a member does not st
   assert.throws(() => send(replacement, 'QA', assign), { code: 'NOT_FOUND' });
   assert.throws(() => send(lead, 'QA', { action: 'cancel', id, version: 2 }), { code: 'INVALID' });
   assert.equal(send(replacement, 'QA', { action: 'verify', id, version: 2 }).work.state, 'verified');
+  assert.deepEqual(alerts(replacement).map(m => m.kind), ['handoff']);
   assert.equal(send(replacement, 'QA', { action: 'cancel', id: another.id, version: 1 }).work.state, 'cancelled');
   assert.deepEqual(report(replacement, { openOnly: true }).work, []);
+  assert.deepEqual(alerts(replacement), []);
+  send(replacement, 'Lead', assign);
+  assert.deepEqual(alerts(replacement), []);
+  assert.equal(report(replacement).agents.find(a => a.alias === 'Replacement').pending, 0);
   assert.throws(() => call(qa, 'inbox'), { code: 'UNAUTHORIZED' });
 });
 

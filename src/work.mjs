@@ -51,7 +51,8 @@ const open = `state NOT IN ('verified', 'cancelled')`;
 const current = 'messageId = latest';
 
 // Only the latest request for the responsible party is actionable. Internal
-// notice kinds cannot be sent by members. A handoff starts a fresh thread.
+// notice kinds cannot be sent by members. A handoff covers work open at
+// the switch. A stop notice is obsolete once the recipient gets the work back.
 export const workWake = `
   (kind = 'info' AND EXISTS (
     SELECT 1 FROM work_history h WHERE h.workspace = messages.workspace
@@ -62,9 +63,15 @@ export const workWake = `
       )
   )) OR (kind = 'handoff' AND EXISTS (
     SELECT 1 FROM coordinators WHERE workspace = messages.workspace AND handoff = messages.id
+  ) AND EXISTS (
+    SELECT 1 FROM work_history h WHERE h.workspace = messages.workspace
+      AND h.workId < messages.id AND ${current} AND ${open}
   )) OR (kind = 'reassigned' AND EXISTS (
-    SELECT 1 FROM work_events e JOIN work_history h ON h.workId = e.workId AND h.messageId = h.latest
-    WHERE e.notice = messages.id AND h.workspace = messages.workspace AND h.assignee <> messages.recipient
+    SELECT 1 FROM work_events e JOIN work_items w ON w.id = e.workId
+    WHERE e.notice = messages.id AND w.workspace = messages.workspace AND NOT EXISTS (
+      SELECT 1 FROM work_events later WHERE later.workId = e.workId
+        AND later.version > e.version AND later.assignee = messages.recipient
+    )
   ))`;
 
 export function coordinator(db, workspace) {

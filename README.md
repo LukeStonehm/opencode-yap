@@ -293,11 +293,24 @@ independent watches running.
 
 - **Availability** is the saved status (initially `available`). **Last contact**
   includes automated inbox checks. Neither proves a session or watch is running.
-- **Pending** counts unacknowledged incoming messages. **Unanswered** counts
-  incoming questions without an explicit answer, even after acknowledgement.
+- **Pending** counts unacknowledged messages that still need attention, regardless
+  of age. These include unanswered questions, incoming answers, blockers and
+  current work requests or notices. A progress update resolves the assignment
+  request. Submitting work for review puts it on the coordinator's count.
+  Verification clears that request without adding one for the specialist.
+  Plain information, ordinary progress and superseded requests don't count.
+- **Unanswered** counts incoming questions without an explicit answer, even
+  after acknowledgement. Sending an `answer` with `replyTo` set to the question ID
+  removes the question from both counts. The answer itself is pending for
+  its recipient until acknowledged.
 - **Last blocker** is when the member last sent a blocker or reported blocked
   work. Check the latest work record for the current state. A watch's status
   is unknown to the broker.
+
+Zero pending can still mean there is mail in the inbox. Only an explicit
+`ackThrough` marks messages handled. The broker calculates these counts from
+existing records without changing inboxes, threads or activity history.
+Use `kind: "question"` for a private request that needs an answer.
 
 Upgrade the broker and gateway before using these features, and update the
 participating adapters to send work. The broker adds tables when it starts;

@@ -54,14 +54,20 @@ function checkViewer(fields) {
   if (!viewerAddress.safeParse(fields).success) throw new YapError('INVALID', 'Invalid viewer workspace or device.');
 }
 
-// Deliberately exclude free-text status details, subjects, bodies and thread
-// identifiers. Acknowledgement and answering are independent operations.
+// Pending and watch checks share the same rule. Only watches have a time
+// window. Neither changes the recipient's cumulative acknowledgement.
+const unanswered = `kind = 'question' AND NOT EXISTS (
+  SELECT 1 FROM messages reply WHERE reply.workspace = messages.workspace
+    AND reply.replyTo = messages.id AND reply.kind = 'answer'
+)`;
+const actionable = `(kind IN ('answer', 'blocker') OR (${unanswered}) OR ${workWake})`;
+
+// Keep status details, subjects, bodies and thread identifiers private.
 const metrics = `
-  (SELECT count(*) FROM messages m WHERE m.workspace = p.workspace AND m.recipient = p.alias
-    AND m.id > p.ack) AS pending,
-  (SELECT count(*) FROM messages m WHERE m.workspace = p.workspace AND m.recipient = p.alias
-    AND m.kind = 'question' AND NOT EXISTS (SELECT 1 FROM messages r
-      WHERE r.workspace = m.workspace AND r.replyTo = m.id AND r.kind = 'answer')) AS unanswered,
+  (SELECT count(*) FROM messages WHERE workspace = p.workspace AND recipient = p.alias
+    AND id > p.ack AND ${actionable}) AS pending,
+  (SELECT count(*) FROM messages WHERE workspace = p.workspace AND recipient = p.alias
+    AND ${unanswered}) AS unanswered,
   (SELECT max(createdAt) FROM (
     SELECT createdAt FROM messages WHERE workspace = p.workspace AND sender = p.alias AND kind = 'blocker'
     UNION ALL SELECT updatedAt FROM work_history
@@ -291,14 +297,8 @@ export class Mailbox {
       if (!summary || ackThrough !== undefined) {
         throw new YapError('INVALID', 'Wake checks require summary and cannot acknowledge mail.');
       }
-      // Filter before pagination. A question answered between ticks needs no wake,
-      // even when earlier incoming mail still prevents a cumulative acknowledgement.
-      const actionable = `${filter} AND createdAt >= ?
-      AND (kind IN ('question', 'answer', 'blocker') OR ${workWake}) AND NOT EXISTS (
-        SELECT 1 FROM messages AS reply
-        WHERE reply.workspace = messages.workspace AND reply.replyTo = messages.id AND reply.kind = 'answer'
-      )`;
-      const page = this.#page(actionable, [workspace, alias, wakeSince], start, limit, true);
+      const recent = `${filter} AND createdAt >= ? AND ${actionable}`;
+      const page = this.#page(recent, [workspace, alias, wakeSince], start, limit, true);
       for (const message of page.messages) {
         if (message.kind === 'info') message.workWake = true;
       }
