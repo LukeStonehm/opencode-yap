@@ -11,8 +11,9 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { gzipSync } from 'node:zlib';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { WebSocket } from 'ws';
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { readGrant } from '../src/bindings.mjs';
 import { request } from '../src/gateway.mjs';
 import { createGateway } from '../src/https.mjs';
@@ -142,7 +143,7 @@ test('TLS listener validates private setup, serves only selected downloads, and 
 test('overview uses the private TLS listener and preserves viewer authorization failures', { skip }, async t => {
   const { root, start, call, flags, cli } = lab(t);
   const broker = await start('serve', '--port', '0');
-  const url = await start(...flags, '--broker-port', new URL(broker).port);
+  const url = await start(...flags, '--allow-viewer', local, '--broker-port', new URL(broker).port);
   const viewer = join(root, 'tablet.yap');
   const workspace = 'work/demo';
   cli('broker', ['grant', workspace, 'Lead', '--server', 'desk', '--out', join(root, 'lead.yap')]);
@@ -161,6 +162,58 @@ test('overview uses the private TLS listener and preserves viewer authorization 
   cli('broker', ['revoke-viewer', workspace, 'tablet']);
   cli('client', args, { fail: /UNAUTHORIZED/, status: 2 });
 });
+
+test('WSS keeps peer, host, TLS and role checks; listen streams only viewer hints and exits on revocation',
+  { skip, timeout: 15000 }, async t => {
+    const { root, start, flags, gateway, cli, cert, call } = lab(t);
+    const broker = await start('serve', '--port', '0');
+    const url = await start(...flags, '--allow-viewer', local, '--broker-port', new URL(broker).port);
+    const viewerOnly = await start(...gateway, '--allow-viewer', local, '--broker-port', new URL(broker).port);
+    const agentOnly = await start(...flags, '--broker-port', new URL(broker).port);
+    assert.equal((await call(`${viewerOnly}/v1/who`, { method: 'POST' })).status, 403);
+    assert.equal((await call(`${viewerOnly}/setup/yap.tar.gz`)).status, 403);
+    assert.equal((await call(`${agentOnly}/v1/overview`, { method: 'POST' })).status, 403);
+    const member = join(root, 'lead.yap');
+    const viewer = join(root, 'view.yap');
+    cli('broker', ['grant', 'work/demo', 'Lead', '--server', 'desk', '--out', member]);
+    cli('broker', ['viewer', 'work/demo', 'tablet', '--url', url, '--out', viewer]);
+    const { token } = readGrant(member);
+    const ca = readFileSync(cert);
+    function connect(role, extra = {}, trust = true, address = url) {
+      const socket = new WebSocket(`${address.replace('https:', 'wss:')}/v1/live/${role}`, {
+        ca: trust ? ca : undefined, headers: { authorization: `Bearer ${token}`, ...extra },
+      });
+      t.after(() => socket.terminate());
+      return socket;
+    }
+    assert.match((await once(connect('member', {}, true, viewerOnly), 'error'))[0].message, /403/);
+    assert.match((await once(connect('viewer', {}, true, agentOnly), 'error'))[0].message, /403/);
+    for (const [role, extra, trust] of [
+      ['member', {}, false], ['member', { host: 'other' }], ['member', { origin: 'https://example.org' }], ['viewer'],
+    ]) {
+      const [error] = await once(connect(role, extra, trust), 'error');
+      assert.match(error.message, trust === false ? /certificate/i : /401|403/);
+    }
+    const child = spawn(process.execPath, [bin, 'listen', viewer], {
+      env: { HOME: root, NODE_EXTRA_CA_CERTS: cert }, stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const closed = once(child, 'close');
+    t.after(() => child.kill());
+    const lines = createInterface({ input: child.stdout });
+    const next = async () => (await once(lines, 'line', { signal: AbortSignal.timeout(3500) }))[0];
+    assert.equal(await next(), 'ready');
+    const changed = next();
+    const socket = connect('member');
+    assert.equal(String((await once(socket, 'message'))[0]), 'ready');
+    assert.equal(await changed, 'changed');
+    const [agent] = cli('client', ['overview', viewer]).agents;
+    assert.equal(agent.presence, 'online');
+    assert.equal(agent.seenAt, null);
+    const denied = next();
+    cli('broker', ['revoke-viewer', 'work/demo', 'tablet']);
+    assert.equal(await denied, 'rejected');
+    assert.equal((await closed)[0], 2);
+  });
 
 test('operator-approved HTTPS pairing works end to end with the real CLI and stdio MCP', { skip, timeout: 60000 }, async t => {
   const { root, start, call, flags, cli, cert } = lab(t);
@@ -222,7 +275,7 @@ test('operator-approved HTTPS pairing works end to end with the real CLI and std
 
   const { command, environment } = cli('client', ['config', '--ca', cert]).mcp.servers.yap;
   assert.equal(environment.NODE_EXTRA_CA_CERTS, cert);
-  const client = new Client({ name: 'yap-https-test', version: '1' });
+  const client = new Client({ name: 'yap-https-test', version: '1' }, { versionNegotiation: { mode: { pin: '2026-07-28' } } });
   try {
     await client.connect(new StdioClientTransport({
       command: command[0], args: command.slice(1), env: { HOME: root, ...environment }, stderr: 'ignore',

@@ -6,8 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { Client } from '@modelcontextprotocol/client';
+import { EventsClientExtension } from '@modelcontextprotocol/client/ext/events';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 
 const bin = join(import.meta.dirname, '../bin/yap.mjs');
 const timeout = 5_000;
@@ -76,8 +77,10 @@ async function lab(t) {
     }));
   }
 
-  async function connect(host) {
-    const client = new Client({ name: 'yap-test', version: '1.0.0' });
+  async function connect(host, extensions = []) {
+    const client = new Client({ name: 'yap-test', version: '1.0.0' }, {
+      versionNegotiation: { mode: { pin: '2026-07-28' } }, extensions,
+    });
     clients.push(client);
     await client.connect(new StdioClientTransport({
       command: process.execPath, args: [bin, 'mcp'], env: env(host), stderr: 'ignore',
@@ -85,7 +88,7 @@ async function lab(t) {
     return sessionID => {
       const request = (name, args = {}) => client.callTool({
         name, arguments: args, _meta: sessionID && { 'ai.opencode/sessionID': sessionID },
-      }, undefined, { timeout });
+      }, { timeout });
       return {
         async call(name, args) {
           const result = await request(name, args);
@@ -102,10 +105,49 @@ async function lab(t) {
   return { cli, grant, bind, connect, url, outage, watch };
 }
 
+test('one MCP adapter routes empty push events to separate session watches, including after reconnect',
+  { timeout: 15_000 }, async t => {
+    const { grant, bind, connect, watch, outage } = await lab(t);
+    bind('Desk', 'ses_one', grant(work, 'QA', 'Desk'));
+    bind('Desk', 'ses_two', grant(personal, 'QA', 'Desk'));
+    bind('Desk', 'ses_lead', grant(work, 'Lead', 'Desk'));
+    const events = new EventsClientExtension();
+    const client = await connect('Desk', [events]);
+    assert.equal(events.supported, true);
+    const lead = client('ses_lead');
+    async function subscribe(id) {
+      const { trigger } = watch('Desk', id);
+      const sub = await events.subscribe({ name: trigger.event, arguments: trigger.args, delivery: 'push' });
+      const stream = sub[Symbol.asyncIterator]();
+      const read = async () => {
+        const { value } = await stream.next();
+        assert.equal(value.name, 'inbox.changed');
+        assert.deepEqual(value.data, {});
+        assert.doesNotMatch(JSON.stringify(value), /private-text|ses_|QA|work[/]app|personal[/]game/);
+      };
+      await read(); // Initial reconciliation cannot impersonate a session.
+      return { read, sub };
+    }
+    const [one, two] = await Promise.all([subscribe('ses_one'), subscribe('ses_two')]);
+    assert.equal((await lead.call('who')).agents.find(a => a.alias === 'QA').presence, 'unknown');
+    await Promise.all([client('ses_one').call('who'), client('ses_two').call('who')]);
+    await Promise.all([one.read(), two.read()]); // Authenticated socket ready.
+    let elsewhere = false;
+    const other = two.read().then(() => { elsewhere = true; });
+    const { id } = await lead.call('send', { to: 'QA', kind: 'question', text: 'private-text' });
+    await one.read();
+    assert.equal((await client('ses_one').call('inbox')).messages[0].id, id);
+    assert.equal(elsewhere, false);
+    await outage(async () => {});
+    await Promise.all([one.read(), other]);
+    assert.equal(elsewhere, true);
+    await Promise.all([one.sub.cancel(), two.sub.cancel()]);
+  });
+
 test('seven quiet watches: 672 real MCP checks over eight simulated hours, zero wake requests', { timeout: 60_000 }, async t => {
   const { grant, bind, connect, watch } = await lab(t);
   const hosts = ['Desk', 'Build', 'Laptop'];
-  const clients = await Promise.all(hosts.map(connect));
+  const clients = await Promise.all(hosts.map(host => connect(host)));
   const AsyncFunction = (async () => {}).constructor;
   let checks = 0;
   const sessions = Array.from({ length: 7 }, (_, i) => {
@@ -114,7 +156,8 @@ test('seven quiet watches: 672 real MCP checks over eight simulated hours, zero 
     bind(host, id, grant(work, `Member${i}`, host));
     const client = clients[i % hosts.length](id);
     const { action, state, trigger, expires } = watch(host, id);
-    assert.equal(trigger.every, '5 minutes');
+    assert.equal(trigger.event, 'inbox.changed');
+    assert.equal(trigger.args.watchVersion, action.args.watchVersion);
     assert.equal(expires, 'in 8 hours');
     const run = new AsyncFunction('input', 'tools', action.code);
     const input = { args: action.args, state, runs: 0 };

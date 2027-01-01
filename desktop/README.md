@@ -7,7 +7,9 @@ loads the TypeScript directly. The plugin has no npm dependencies.
 
 ## Set up your workspaces
 
-1. [Issue a separate viewer file](../README.md#view-a-workspace) for each
+1. On the private gateway, specify `--allow-viewer` for each remote viewing
+   device, including computers also listed under `--allow` for agent access.
+   [Issue a separate viewer file](../README.md#view-a-workspace) for each
    workspace on this device. Keep each file private (mode `0600`), outside the plugin and all
    projects. Check that `node /opt/yap/bin/yap.mjs overview /home/alex/.yap-grants/desk-view.yap`
    works with your paths. For private HTTPS, set `NODE_EXTRA_CA_CERTS` to the
@@ -65,12 +67,14 @@ panel only updates workspace data.
   Switching back restores that workspace's last snapshot, refresh time, tab,
   pages and open details immediately while the new data loads.
   The time beside the checkbox tells you when the data was fetched.
-- **Refresh** loads the selected workspace immediately. **Auto-refresh every
-  minute** is off by default. Check it to refresh every 60 seconds while the
-  Yap tab is visible in the current session. It skips checks while the window
-  is hidden or minimized, a request is running or a page change awaits your
-  confirmation. Closing the Yap tab turns it off.
-- **Overview** separates reported availability from last contact. Automated
+- **Refresh** loads the selected workspace immediately. **Live updates** is
+  off by default. Enable it to listen for changes while the Yap tab is visible
+  in the current session. **Connected** means the viewer stream is ready.
+  A one-minute refresh catches missed changes, including during reconnects.
+  Updates wait while a page change awaits confirmation. Closing the Yap tab
+  turns live updates off. You can use multiple devices independently.
+- **Overview** separates the agent adapter's [connection](../README.md#connections-and-presence)
+  from reported availability, shared focus and last contact. Automated
   inbox checks count as contact. Watch status is unknown. **Pending** counts
   unacknowledged messages that still need attention, regardless of age.
   Informational mail, progress reports, verified receipts and superseded
@@ -83,7 +87,9 @@ panel only updates workspace data.
   switching tabs. Work and activity keep separate page positions.
 - Each read runs the configured Node executable with the CLI, `overview`,
   viewer file path and optional numeric page arguments. The CLI reads the
-  grant and contacts the broker. The panel ignores project options and session
+  grant and contacts the broker. For live updates, the panel runs `listen`
+  with the same viewer file and CA and refreshes on a change hint. The panel
+  ignores project options and session
   paths. It has no network or write capabilities and starts no models or watches.
 
 All configured choices are available to the operator from any session in the
@@ -91,6 +97,6 @@ window. Changing projects does not change the selection or any agent's binding.
 Each window keeps one snapshot per workspace in memory until the plugin reloads
 or the window closes. A failed refresh marks existing data **Stale** and
 retains the last successful time. A rejected grant (CLI exit 2) or a workspace
-mismatch clears only that workspace's view. Revocation is detected only on
-refresh. Restore access and refresh again to recover.
+mismatch clears only that workspace's view. A live connection also detects
+revocation. Restore access and refresh again to recover.
 Disable Yap in **Settings → Extensions → Plugins** to stop using the panel.

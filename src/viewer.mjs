@@ -19,13 +19,16 @@ export function issueViewerFile(mailbox, viewer, { out, url = DEFAULT_URL, rotat
   }));
 }
 
-export async function overview(path, page) {
-  let viewer;
+export function readViewer(path) {
   try {
-    viewer = viewerSchema.parse(JSON.parse(readRegular(path, maxBytes).toString('utf8')));
+    return viewerSchema.parse(JSON.parse(readRegular(path, maxBytes).toString('utf8')));
   } catch {
     throw new YapError('INVALID', 'Expected a valid private viewer file (mode 0600).');
   }
+}
+
+export async function overview(path, page) {
+  const viewer = readViewer(path);
   const result = await request(viewer, 'overview', page);
   if (result.workspace !== viewer.workspace || JSON.stringify(result).includes(viewer.token)) {
     throw new YapError('INVALID', 'Unexpected overview response from the broker.');

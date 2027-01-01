@@ -31,7 +31,7 @@ test('config is portable and contains no credentials; help and config create no 
   assert.match(invoke('--help').stdout, /yap grant/);
   const output = JSON.parse(invoke('config').stdout);
   assert.deepEqual(output.mcp.servers.yap, {
-    type: 'local', command: [process.execPath, cli, 'mcp'], environment: { YAP_HOME: home },
+    type: 'local', protocol: '2026-07-28', command: [process.execPath, cli, 'mcp'], environment: { YAP_HOME: home },
   });
   assert.equal(existsSync(home), false);
   assert.equal(invoke('grant', member.workspace, member.alias, '--out', join(root, 'x.yap')).status, 1);

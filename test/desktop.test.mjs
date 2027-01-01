@@ -23,7 +23,7 @@ const work = {
 const data = {
   workspace: 'test/site', coordinator: 'Lead',
   agents: [{ alias: 'QA', state: 'away', seenAt: 101, pending: 2, unanswered: 4, lastBlockerAt: null,
-    focus: 'Test draft', focusAt: 100 }],
+    focus: 'Test draft', focusAt: 100, presence: 'unknown' }],
   work: [{ ...work, id: 8, title: 'New draft', evidence: '', link: '' }, work],
   activity: [{ id: 9, workId: 7, title: work.title, actor: 'QA', assignee: 'QA', state: 'blocked', createdAt: 102 }],
   nextBefore: 7, nextActivityBefore: 9,
@@ -31,7 +31,7 @@ const data = {
 const success = (snapshot = data) => ({ ok: true, code: 0, stdout: JSON.stringify(snapshot) });
 
 // Run the TypeScript entry unmodified under Node 24 in a private mock Desktop folder.
-async function host(t, config = paths) {
+async function host(t, config = paths, streams) {
   const dir = mkdtempSync(join(tmpdir(), 'yap-panel-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   cpSync(desktop, dir, { recursive: true });
@@ -60,7 +60,15 @@ async function host(t, config = paths) {
     Layout: { PanelState: id => { assert.equal(id, 'overview'); return state; } },
     System: { Now: () => 200 + calls.length },
     I18n: { Date: ms => `time-${ms}` },
-    Process: { async RunAsync(spec) {
+    Process: { Spawn: streams && (spec => {
+      const child = {
+        spec, Kill() { this.killed = true; },
+        Output: { Connect(handler) { child.output = handler; } },
+        Exited: { Connect(handler) { child.exit = handler; } },
+      };
+      streams.push(child);
+      return child;
+    }), async RunAsync(spec) {
       calls.push(spec);
       if (output instanceof Error) throw output;
       if (typeof output === 'function') return output(spec);
@@ -286,6 +294,48 @@ test('auto-refresh runs once per minute only for a visible, opted-in session and
   assert.equal(p.calls.length, 3);
 });
 
+test('live updates use one visible viewer, coalesce hints and isolate old streams and denials', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const streams = [];
+  const p = await host(t, multi, streams);
+  const first = success({ ...data, workspace: site.workspace, agents: [{ ...data.agents[0], presence: 'online' }] });
+  await p.open(first);
+  assert.match(p.screen(), /Connection: online/);
+  assert.equal(streams.length, 0);
+  p.auto(true);
+  const [one] = streams;
+  assert.deepEqual(one.spec, { program: paths.node, args: [paths.cli, 'listen', paths.viewer],
+    env: { NODE_EXTRA_CA_CERTS: paths.ca } });
+  one.output('stderr', 'changed');
+  one.output('stdout', 'arbitrary text');
+  assert.equal(p.calls.length, 1);
+  await one.output('stdout', 'ready\n');
+  assert.match(p.screen(), /Connected/);
+  const pending = Promise.withResolvers();
+  const request = p.refresh(() => pending.promise);
+  one.output('stdout', 'changed');
+  one.output('stdout', 'changed');
+  p.result(first);
+  pending.resolve(first);
+  await request;
+  assert.equal(p.calls.length, 4);
+  p.visible(false);
+  assert.equal(one.killed, true);
+  p.visible(true);
+  assert.equal(streams.length, 2);
+  await p.choose(game.workspace, success({ ...data, workspace: game.workspace, coordinator: 'Maker' }));
+  assert.equal(streams[1].killed, true);
+  t.mock.timers.tick(1000);
+  assert.deepEqual(streams[2].spec.args, [paths.cli, 'listen', game.viewer]);
+  one.output('stdout', 'rejected');
+  assert.match(p.screen(), /Maker/);
+  streams[2].output('stdout', 'rejected');
+  assert.doesNotMatch(p.screen(), /Maker|Test draft/);
+  assert.match(p.screen(), /rejected viewer/);
+  assert.equal(streams[2].killed, true);
+  p.close();
+});
+
 test('timed reads respect pending page choices, busy state, stale data and viewer revocation', async t => {
   t.mock.timers.enable({ apis: ['setInterval'] });
   const p = await host(t);
@@ -428,6 +478,7 @@ test('the panel uses the real CLI without member calls; mail survives outage and
   const workspace = 'work/site';
   const [lead, qa] = ['Lead', 'QA'].map(alias => db.issue({ workspace, alias, server: 'desk' }).token);
   db.setCoordinator({ workspace, alias: 'Lead' });
+  db.call(lead, 'status', { state: 'available', emoji: '🧪', focus: 'Running tests', detail: 'member-only' });
   db.call(lead, 'send', { to: 'QA', text: 'private-text', key: 'a',
     work: { action: 'assign', title: 'Inspect a draft', next: 'Run checks' } });
   const viewer = join(root, 'view.yap');
@@ -450,6 +501,8 @@ test('the panel uses the real CLI without member calls; mail survives outage and
   server.on('request', req => requests.push(req.url));
   await p.open(run);
   assert.match(p.screen(), /1 pending/);
+  assert.match(p.screen(), /🧪 Running tests/);
+  assert.doesNotMatch(p.screen(), /member-only/);
   p.tab('Work');
   assert.match(p.screen(), /Inspect a draft/);
   assert.doesNotMatch(p.screen(), /private-text/);

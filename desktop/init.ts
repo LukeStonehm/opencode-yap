@@ -9,6 +9,7 @@ type Settings = {
   viewer?: string; ca?: string; // Original single-viewer configuration.
 };
 type Agent = {
+  presence: 'online' | 'stale' | 'offline' | 'unknown';
   alias: string; state: string; seenAt: Time; pending: number; unanswered: number;
   lastBlockerAt: Time; focus: string; focusAt: Time;
 };
@@ -56,6 +57,7 @@ function parse(stdout: string): Snapshot {
     (s.nextBefore !== null && !id(s.nextBefore)) ||
     (s.nextActivityBefore !== null && !id(s.nextActivityBefore)) ||
     !s.agents.every(a => [a.alias, a.state, a.focus].every(text) &&
+      ['online', 'stale', 'offline', 'unknown'].includes(a.presence) &&
       [a.seenAt, a.lastBlockerAt, a.focusAt].every(time) &&
       [a.pending, a.unanswered].every(n => Number.isSafeInteger(n) && n >= 0)) ||
     !s.work.every(w => item(w) && id(w.version) && Number.isSafeInteger(w.updatedAt) &&
@@ -122,16 +124,82 @@ export default plugin.defineWindow(ctx => {
     const entry = entries.find(item => item.workspace === value);
     if (!entry || entry === active) return;
     generation++;
+    stopLive();
     active = entry;
     busy = false;
     page = 'current';
+    syncLive();
     return refresh();
   }
 
   // Opening the panel reads once. Only opted-in tabs repeat this check.
   const timers = new Map<string, number>();
   let visible = true;
-  app.VisibilityChanged.Connect(shown => { visible = shown; });
+  let stream: ProcessHandle | undefined;
+  let watching: number | undefined;
+  let connected = false;
+  let queued = false;
+  let retryAt = 0;
+  app.VisibilityChanged.Connect(shown => { visible = shown; syncLive(); });
+  app.RouteChanged?.Connect(() => syncLive());
+
+  function stopLive() {
+    const previous = stream;
+    stream = undefined;
+    queued = false;
+    connected = false;
+    previous?.Kill();
+    if (previous) changed.Fire();
+  }
+
+  function liveVisible() {
+    const id = app.Route().sessionId;
+    return visible && id && timers.has(id) && layout.PanelState('overview') === 'visible';
+  }
+
+  // Keep viewer credentials and private CA handling inside the trusted CLI.
+  // Its line-buffered stdout is a hint only. All data comes through overview.
+  function syncLive() {
+    if (!liveVisible()) return stopLive();
+    if (stream || clock.Now() < retryAt || active.failure || !active.snapshot) return;
+    const { viewer, ca } = active;
+    let child: ProcessHandle;
+    try {
+      child = process.Spawn({
+        program: node, args: [cli, 'listen', viewer], env: ca ? { NODE_EXTRA_CA_CERTS: ca } : {},
+      });
+    } catch { retryAt = clock.Now() + 30_000; return; }
+    stream = child;
+    child.Output.Connect((channel, line) => {
+      if (stream !== child || channel !== 'stdout') return;
+      const hint = line.trim();
+      if (hint === 'rejected') return rejected();
+      if (!liveVisible()) return stopLive();
+      if (!['ready', 'changed', 'offline'].includes(hint)) return;
+      connected = hint !== 'offline';
+      changed.Fire();
+      if (!connected || page !== 'current') return;
+      if (busy) queued = true;
+      else return refresh();
+    });
+    child.Exited.Connect(exit => {
+      if (stream !== child) return;
+      stream = undefined;
+      connected = false;
+      if (exit.code === 2) return rejected();
+      retryAt = clock.Now() + 30_000;
+      changed.Fire();
+    });
+  }
+
+  function rejected() {
+    generation++;
+    busy = false;
+    stopLive();
+    Object.assign(active, emptyView(), { failure: 'Broker rejected viewer access. Check the viewer file and refresh.' });
+    page = 'current';
+    changed.Fire();
+  }
 
   function refreshVisible(sessionId: string) {
     if (!visible || page !== 'current' || app.Route().sessionId !== sessionId) return;
@@ -142,10 +210,14 @@ export default plugin.defineWindow(ctx => {
     if (enabled === timers.has(sessionId) || !configured) return;
     if (enabled) {
       timers.set(sessionId, setInterval(() => refreshVisible(sessionId), 60_000));
+      // The host has no panel blur signal; check local visibility only.
+      watching ??= setInterval(syncLive, 1000);
     } else {
       clearInterval(timers.get(sessionId));
       timers.delete(sessionId);
+      if (!timers.size) { clearInterval(watching); watching = undefined; }
     }
+    syncLive();
     changed.Fire();
   }
 
@@ -171,6 +243,7 @@ export default plugin.defineWindow(ctx => {
       if (source.snapshot !== snapshot) return;
       Object.assign(source, emptyView(), { failure });
       if (source === active) {
+        stopLive();
         page = 'current';
         if (request !== generation) changed.Fire();
       }
@@ -208,6 +281,10 @@ export default plugin.defineWindow(ctx => {
     } finally {
       if (request === generation) {
         busy = false;
+        if (queued) {
+          queued = false;
+          if (liveVisible() && page === 'current') void refresh();
+        }
         changed.Fire();
       }
     }
@@ -220,6 +297,7 @@ export default plugin.defineWindow(ctx => {
       ]),
       !s.agents.length && line('No agents.'),
       ...s.agents.map(a => card(a.alias, a.state, [
+        caption(`Connection: ${a.presence}`),
         ...(a.focus ? [line(a.focus), caption(`Focus updated ${date(a.focusAt)}`)] : []),
         ui.row({ gap: 8, align: 'center', wrap: true }, [
           ui.badge({ text: `${a.pending} pending`, variant: a.pending ? 'accent' : 'subtle' }),
@@ -302,9 +380,10 @@ export default plugin.defineWindow(ctx => {
         ]),
         ui.row({ gap: 8, align: 'center', justify: 'between', wrap: true }, [
           ui.checkbox({
-            text: 'Auto-refresh every minute', checked: timers.has(sessionId), disabled: !configured,
+            text: 'Live updates', checked: timers.has(sessionId), disabled: !configured,
             onChange: event => autoRefresh(sessionId, event.checked === true),
           }),
+          timers.has(sessionId) && caption(connected ? 'Connected' : '1 min fallback'),
           refreshed !== null && caption(`Updated ${date(refreshed)}`),
         ]),
         !configured ? line('Check workspace names and absolute paths in config.ts and reload Yap.', 'status-warning')

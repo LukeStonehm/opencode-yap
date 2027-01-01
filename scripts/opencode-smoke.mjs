@@ -21,15 +21,22 @@ const stop = [];
 const box = new Mailbox(':memory:');
 const broker = createBroker(box);
 const calls = [];
+let setupCode;
 const responder = createServer(async (req, res) => {
   if (req.url !== '/v1/chat/completions') { res.writeHead(404).end(); return; }
   let body = '';
   for await (const chunk of req) body += chunk;
-  const latest = JSON.parse(body).messages.findLast(m => m.role === 'user');
-  calls.push(JSON.stringify(latest?.content ?? ''));
+  const { messages } = JSON.parse(body);
+  const latest = messages.findLast(m => m.role === 'user');
+  const setup = JSON.stringify(latest?.content).includes('Set up live fixture');
+  const code = setup && setupCode;
+  if (code) setupCode = undefined;
+  if (!setup) calls.push(JSON.stringify(latest?.content ?? ''));
   res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-  for (const delta of [{ role: 'assistant' }, { content: 'Recorded.' }, {}]) {
-    const finish_reason = Object.keys(delta).length ? null : 'stop';
+  const reply = code ? { tool_calls: [{ index: 0, type: 'function', id: 'call_setup',
+    function: { name: 'execute', arguments: JSON.stringify({ code }) } }] } : { content: 'Recorded.' };
+  for (const delta of [{ role: 'assistant' }, reply, {}]) {
+    const finish_reason = Object.keys(delta).length ? null : code ? 'tool_calls' : 'stop';
     res.write(`data: ${JSON.stringify({ choices: [{ delta, finish_reason }] })}\n\n`);
   }
   res.end('data: [DONE]\n\n');
@@ -116,7 +123,7 @@ async function start(alias, workspace = work, previous) {
   const { version } = await api('info');
   const sessionID = previous?.sessionID ?? (await api('session', {
     title: `Yap fixture ${alias}`, location: { directory }, model: { providerID: 'fixture', id: 'fixed' },
-    permissions: ['execute', 'yap_who', 'yap_send', 'yap_inbox', 'yap_thread', 'yap_status']
+    permissions: ['execute', 'automation_update', 'automation', 'yap_who', 'yap_send', 'yap_inbox', 'yap_thread', 'yap_status']
       .map(action => ({ action, resource: '*', effect: 'allow' })),
   })).id;
   if (!previous) {
@@ -127,7 +134,7 @@ async function start(alias, workspace = work, previous) {
   }
 
   const prefix = 'experimental/automation';
-  const watchID = previous?.watchID ?? (await api(prefix, { sessionID, ...yap('watch', sessionID) })).id;
+  const watchID = previous?.watchID ?? (await api(prefix, { sessionID, ...yap('watch', sessionID, '--every', '5 minutes') })).id;
   async function fire(id) {
     const ran = await api(`${prefix}/${id}/run`, {});
     assert.equal(ran.lastOutcome, 'fired', ran.lastOutput ?? 'No run result');
@@ -174,7 +181,33 @@ async function start(alias, workspace = work, previous) {
   assert.equal(identity.self, alias);
   assert.equal(identity.workspace, workspace);
   console.log(`OpenCode ${version}: ${workspace}/${alias} ${previous ? 'resumed' : 'bound'} via stdio`);
-  return { run, tick, sessionID, watchID, close };
+  async function live() {
+    // OpenCode accepts event triggers only from a local session's tool call.
+    // Have the isolated fixture issue the update, preserving the existing cursor.
+    const path = `${prefix}/${watchID}`;
+    const { trigger } = yap('watch', sessionID);
+    const before = await api(path);
+    setupCode = `return await tools.automation.update(${JSON.stringify({ id: watchID, trigger })})`;
+    await api(`session/${sessionID}/prompt`, { text: 'Set up live fixture' });
+    await api(`experimental/session/${sessionID}/wait`, {});
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      const active = await api(path);
+      if (active.runCount > before.runCount && !active.running) {
+        assert.equal(active.lastOutcome, 'fired');
+        assert.deepEqual(active.state, before.state);
+        return async expected => {
+          await api(`experimental/session/${sessionID}/wait`, {});
+          const result = await api(path);
+          assert.equal(result.state.after, expected);
+          assert.equal(result.runCount, active.runCount + 1);
+        };
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    throw new Error('Live watch did not reconcile on subscribe.');
+  }
+  return { run, tick, sessionID, watchID, close, live };
 }
 
 let modelURL, brokerURL;
@@ -226,9 +259,11 @@ try {
   assert.equal(progress.work.state, 'in_progress');
   await lead.tick();
   const beforeReads = calls.length;
+  await back.run('status(input.args)', { state: 'available', emoji: '🧪', focus: 'Running tests' });
   for (let i = 0; i < 2; i++) {
     const board = await lead.run('who({work:{}})');
     assert.equal(board.coordinator, 'Lead');
+    assert.equal(board.agents.find(a => a.alias === 'QA').focus, '🧪 Running tests');
     assert.deepEqual(board.work, [progress.work]);
   }
   await back.tick();
@@ -256,6 +291,17 @@ try {
   assert.deepEqual((await back.run('inbox({})')).messages.at(-1).work, verified.work);
   await back.tick();
 
+  assert.equal(board.agents.find(a => a.alias === 'QA').presence, 'online');
+  const checkPush = await personal.live();
+  assert.equal(calls.length, 5);
+  const notice = once(responder, 'request', { signal: AbortSignal.timeout(8000) });
+  const local = box.issue({ workspace: 'personal/demo', alias: 'Other', server: 'local' });
+  const pushed = box.call(local.token, 'send', { to: 'QA', kind: 'question', text: 'private-text live' });
+  await notice;
+  await checkPush(pushed.id);
+  assert.ok(calls.at(-1).includes(`Yap inbox IDs: ${pushed.id}`));
+  assert.ok(!calls.at(-1).includes('private-text'));
+
   await back.run('status({state:"stopped"})');
   await lead.run('send({to:"QA",kind:"blocker",text:"Stay asleep"})');
   // Making a specialist available again cannot revive the previous mission.
@@ -264,9 +310,9 @@ try {
   assert.equal((await back.run('inbox({})')).messages.at(-1).text, 'Stay asleep');
   box.revoke({ workspace: work, alias: 'Lead' });
   assert.equal((await lead.tick()).status, 'done');
-  assert.equal(calls.length, 5);
-  console.log('Passed: live timer, project isolation, reply, quiet repeats, offline recovery, batching, work handoff, quiet reads, stop and revoke.');
-  console.log('Exactly 5 IDs-only notices reached a local fixed-response fixture. No real model was used.');
+  assert.equal(calls.length, 6);
+  console.log('Passed: timer, live push, presence, isolation, reply, quiet repeats, offline recovery, batching, work handoff, quiet reads, stop and revoke.');
+  console.log('Exactly 6 IDs-only notices reached a local fixed-response fixture. No real model was used.');
 } finally {
   await Promise.allSettled(stop.map(close => close()));
   for (const server of [broker, responder]) { server.close(); server.closeAllConnections(); }

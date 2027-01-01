@@ -23,8 +23,8 @@ function sample(workspace, alias, tester, title, next) {
   const lead = add(alias);
   const qa = add(tester);
   box.setCoordinator({ workspace, alias });
-  box.call(lead, 'status', { state: 'available', focus: 'Review submissions' });
-  box.call(qa, 'status', { state: 'busy', focus: title });
+  box.call(lead, 'status', { state: 'available', emoji: '👀', focus: 'Review submissions' });
+  box.call(qa, 'status', { state: 'busy', emoji: '🧪', focus: title });
   const send = (token, to, key, work) => box.call(token, 'send', { to, key, text: 'Preview only', work }).work;
   let item = send(lead, tester, 'start', { action: 'assign', title, next });
   return {

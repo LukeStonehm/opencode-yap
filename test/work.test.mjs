@@ -82,6 +82,24 @@ test('viewer authentication is separate, revocable and read-only, even across re
   assert.equal(overview(elsewhere).workspace, other);
 });
 
+test('emoji status replaces one shared line without adding mail or watch data', t => {
+  const { lead, qa, call, report, restart } = lab(t);
+  const focus = () => report(lead).agents.find(a => a.alias === 'QA').focus;
+  const quiet = call(lead, 'inbox', wake);
+  const status = fields => call(qa, 'status', { state: 'available', ...fields });
+  status({ emoji: '🧪', focus: 'x'.repeat(138) });
+  restart();
+  status({});
+  assert.equal(focus(), `🧪 ${'x'.repeat(138)}`);
+  status({ emoji: '🛠️' });
+  assert.equal(focus(), '🛠️');
+  status({ focus: 'Reviewing' });
+  assert.equal(focus(), 'Reviewing');
+  status({ focus: '' });
+  assert.equal(focus(), '');
+  assert.deepEqual(call(lead, 'inbox', wake), quiet);
+});
+
 test('six verified assignments leave no pending receipts without acknowledging or losing mail', t => {
   const f = lab(t);
   const { lead, qa, peer, member, call, send, set, report, restart } = f;

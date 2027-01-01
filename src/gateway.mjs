@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import { attachLive } from './live.mjs';
 import { inputs, YapError } from './protocol.mjs';
 
 export const DEFAULT_PORT = 7437;
@@ -76,9 +77,14 @@ export function apiHandler(dispatch) {
   };
 }
 
-export function createBroker(mailbox) {
-  return createServer(serverOptions, apiHandler((token, tool, args) =>
-    tool === 'overview' ? mailbox.overview(token, args) : mailbox.call(token, tool, args)));
+export function createBroker(mailbox, options) {
+  const server = createServer(serverOptions, apiHandler((token, tool, args) => {
+    const result = tool === 'overview' ? mailbox.overview(token, args) : mailbox.call(token, tool, args);
+    if (result.agents) live.annotate(result);
+    return result;
+  }));
+  const live = attachLive(server, mailbox, options);
+  return server;
 }
 
 // Only a local operator can set the broker URL. Never follow redirects with a grant.
@@ -91,6 +97,10 @@ export async function request({ url, token }, tool, args, { signal } = {}) {
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       body: JSON.stringify(args),
     });
+    if (tool === 'overview' && [401, 403].includes(res.status)) {
+      await res.body?.cancel();
+      throw new YapError('UNAUTHORIZED', 'Viewer access rejected.');
+    }
     const result = await res.json();
     if (res.ok && result && typeof result === 'object' && !Array.isArray(result)) return result;
     const error = result?.error;

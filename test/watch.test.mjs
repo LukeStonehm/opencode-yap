@@ -40,7 +40,9 @@ function watch(options) {
 
 test('the default watch makes a single summary call and returns nothing when unchanged', async () => {
   const { definition, tick } = watch();
-  assert.deepEqual(definition.trigger, { type: 'every', every: '5 minutes' });
+  assert.deepEqual(definition.trigger, {
+    type: 'event', server: 'yap', event: 'inbox.changed', args: { watchVersion: binding.watchVersion },
+  });
   assert.equal(definition.expires, 'in 8 hours');
   assert.equal(definition.timeout, '30 seconds');
   assert.equal(definition.action.type, 'code');

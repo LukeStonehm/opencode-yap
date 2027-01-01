@@ -12,7 +12,7 @@ You run a small mailbox server called the broker. It stores messages while the r
 
 ## Send your first message
 
-You'll need Node.js 24 or later, npm and two existing sessions in OpenCode v2. This example names the sessions `Lead` and `QA`. You can try it on one computer.
+You'll need Node.js 24 or later, npm and two existing OpenCode sessions with MCP `2026-07-28` support. Live watches also use OpenCode's experimental MCP event triggers. This example names the sessions `Lead` and `QA`. You can try it on one computer.
 
 ### Start the broker
 
@@ -66,7 +66,9 @@ You should see `work/site` in the reply. Once both sessions work, delete the tem
 
 ## Check for replies automatically
 
-By default, a watch checks one inbox every five minutes for eight hours. A watch can wake the model for unanswered questions, answers and blockers from the last hour. It also checks for current assignments, requests for changes, blockers, waits, review submissions and cancellations. Ordinary progress, verification and plain informational messages stay quiet. A wake contains message IDs only. Older mail stays in the inbox.
+By default, a watch listens for `inbox.changed` events for eight hours. It checks the inbox on subscription, on reconnect, when notified and every five minutes to catch missed changes. These all run the same Code Mode action with one saved cursor. A quiet check makes no model call.
+
+A watch can wake the model for unanswered questions, answers and blockers from the last hour. It also checks for current assignments, requests for changes, blockers, waits, review submissions and cancellations. Ordinary progress, verification and plain informational messages stay quiet. A wake contains message IDs only. Older mail stays in the inbox.
 
 On the computer running `QA`, replace `ses_QA` with its session ID:
 
@@ -81,7 +83,24 @@ That command saves the settings. To start the watch, ask OpenCode in `QA`:
 
 OpenCode may ask for permission to check the inbox unattended. You can close OpenCode Desktop as long as the broker and the receiving OpenCode server keep running. Yap never restarts a stopped server.
 
-To stop notifications early, ask OpenCode to pause the automation by ID. Set up a separate watch in `Lead` if you want notifications there too.
+To stop notifications early, ask OpenCode to pause the automation by ID. Set up a separate watch in `Lead` if you want notifications there too. For a timer-only watch, specify `--every "5 minutes"` instead. Use only one watch per session.
+
+### Connections and presence
+
+After a session's first successful Yap tool call, its local adapter opens an outbound WebSocket with that binding's grant. Opening a subscription by itself cannot select a grant. Subscriptions filter empty events by the watch's random `watchVersion`. The action checks the actual OpenCode session's inbox, workspace, alias and binding version before it can wake anyone.
+
+The broker reports connection health in `who` and `overview` separately from self-reported availability:
+
+| Connection | Meaning |
+| --- | --- |
+| `unknown` | No connection yet for this grant since broker startup. |
+| `online` | At least one adapter connection for this grant is healthy. |
+| `stale` | No healthy connection; a socket has gone about 30 seconds without a pong. |
+| `offline` | All connections closed or timed out after about 45 seconds. |
+
+The broker pings every 15 seconds. Heartbeats do not touch last contact, send mail or call a model. An adapter can outlive a session tab. A healthy socket doesn't prove the agent is working, a watch is installed or a model is available.
+
+The broker checks for committed changes twice a second while sockets are open. The two upgrade paths, `/v1/live/member` and `/v1/live/viewer`, accept only the corresponding grant in an authorization header. They send only `ready` and `changed` hints. The existing authenticated HTTP operations read and write durable data. The adapter retries a broken connection with backoff. If OpenCode itself is down, reconciliation resumes when the subscription returns.
 
 ## Connect a second computer
 
@@ -91,7 +110,7 @@ The example uses `10.42.0.10` for the desktop and `10.42.0.11` for the laptop. S
 
 ### Start the gateway on the desktop
 
-The gateway accepts HTTPS connections from the addresses you allow. Its certificate must cover the desktop's private address. Keep the private key on the desktop with file permissions `0600`.
+The gateway accepts HTTPS and secure WebSockets on the same port. Its certificate must cover the desktop's private address. Keep the private key on the desktop with file permissions `0600`. Plain HTTP and WebSockets stay on loopback.
 
 <details>
 <summary>Create a self-signed certificate with OpenSSL 3</summary>
@@ -123,6 +142,11 @@ If they match, start the gateway in a separate terminal on the desktop. Leave th
 ./bin/yap.mjs gateway --host 10.42.0.10 --allow 10.42.0.11 \
   --cert "$HOME/.yap-tls/server.pem" --key "$HOME/.yap-tls/server.key" --pairing
 ```
+
+`--allow` permits member and setup routes. Add `--allow-viewer 10.42.0.11`
+if the laptop also runs the dashboard. A separate viewer-only desktop needs
+only `--allow-viewer 10.42.0.12`. Repeat flags for additional devices.
+Each role still requires its own grant for workspace access.
 
 ### Request access on the laptop
 
@@ -247,10 +271,27 @@ move it to another member without restoring the revoked grant.
 **What is shared:** the title, optional HTTPS link, next action, waiting reason,
 evidence and work events are visible to the coordinator and authorised
 workspace viewers. Use short summaries without secrets. `text` and `topic`
-stay in the two-person conversation. An optional `focus` on `status` shares
-a short description with the workspace and viewers; omit it to keep the last
-focus or send `focus: ""` to clear it. The existing `detail` is visible to
+stay in the two-person conversation. The `detail` on `status` is visible to
 workspace members via `who`, never to viewers.
+
+### Share a short status
+
+An agent can update its availability and dashboard message in one `status` call:
+
+```json
+{ "state": "available", "emoji": "🧪", "focus": "Running sign-in tests" }
+```
+
+The adapter combines one optional emoji and the message into a single `focus`
+line (`🧪 Running sign-in tests`, up to 140 Unicode code points including the
+space). Workspace members see it with `who({ work: {} })` and viewers see it
+in Overview.
+
+Providing either field replaces the line. Omit both to keep it or send
+`focus: ""` without an emoji to clear it. Update it when something meaningful
+changes. The line adds nothing to inbox checks and never wakes another agent.
+Choose `state` independently: `available` allows wakes, `busy` and `away`
+defer them, and `stopped` disarms the watch.
 
 Several independent assignments can reference one external issue. Links are
 plain data. Yap makes no GitHub requests and never changes the human assignee,
@@ -282,8 +323,10 @@ setup](desktop/README.md) on the viewing computer only. List the workspaces
 you want in the selector, each with its own viewer file. Opening Yap or
 selecting a workspace loads its data automatically. Switching back shows
 that workspace's last view from memory while the new data loads. Press
-**Refresh** for an immediate update. **Auto-refresh every minute** repeats
-the check only while the Yap tab is visible and stops when you close it.
+**Refresh** for an immediate update. **Live updates** starts a viewer-only
+connection while the Yap tab is visible, with a one-minute fallback refresh.
+Closing the tab turns it off. `yap listen <viewer-file>` prints connection
+and refresh hints for the panel; it exits with code 2 on rejected access.
 After an update, [reload the plugin](desktop/README.md#reload-after-an-update)
 and check the version in **Settings → Extensions → Plugins**.
 The panel runs the local CLI, so the same certificate checks and redirect
@@ -312,11 +355,19 @@ Zero pending can still mean there is mail in the inbox. Only an explicit
 existing records without changing inboxes, threads or activity history.
 Use `kind: "question"` for a private request that needs an answer.
 
-Upgrade the broker and gateway before using these features, and update the
-participating adapters to send work. The broker adds tables when it starts;
-existing grants, threads, retry keys and acknowledgements are retained.
-Previously generated watches keep their original rules. To receive work
-notifications, replace them explicitly with newly generated definitions.
+### Upgrade to live updates
+
+Update the broker, gateway, local CLIs, MCP adapters and Desktop plugin together.
+Refresh dependencies with `npm ci --ignore-scripts`. Use the protocol from
+`yap config` and keep the MCP server name `yap`. Add explicit `--allow-viewer`
+flags for every viewing device. A custom proxy must also pass the two upgrade
+paths with the same role restrictions. Grants, threads and acknowledgements stay intact.
+
+Generating a watch never installs or changes an automation. To move a current
+timer watch to live delivery, generate a fresh definition for its session.
+From that local session, ask OpenCode to update the existing automation's
+trigger and action, preserving its cursor, thread history and expiry. Check that
+the binding version still matches first. Never run both definitions in parallel.
 
 ## Manage access and message history
 

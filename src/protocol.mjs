@@ -15,6 +15,7 @@ const id = z.int().positive();
 const page = { after: z.int().nonnegative().default(0), limit: z.int().min(1).max(25).default(20) };
 const line = size => z.string().trim().max(size).regex(/^[^\x00-\x1f\x7f]*$/);
 const short = size => line(size).default('');
+const focus = line(140);
 const shared = size => line(size).min(1).refine(value => value.isWellFormed());
 const link = shared(512).refine(value => {
   if (!/^https:\/\/[^\s\\]+$/.test(value) || !URL.canParse(value)) return false;
@@ -60,13 +61,21 @@ export const inputs = {
   status: z.strictObject({
     state: z.enum(['available', 'busy', 'away', 'stopped']),
     detail: short(140),
-    focus: line(140).optional(),
+    focus: focus.optional(),
+    emoji: z.string().refine(value => /^\p{RGI_Emoji}$/v.test(value)).optional(),
   }),
 };
 
 export function parseInput(tool, args) {
   if (!Object.hasOwn(inputs, tool)) throw new YapError('NOT_FOUND', 'Unknown tool.');
   const result = inputs[tool].safeParse(args);
+  // Send a single shared line so existing brokers and viewers need no upgrade.
+  if (result.success && tool === 'status' && result.data.emoji !== undefined) {
+    const { emoji, ...status } = result.data;
+    const combined = focus.safeParse(status.focus ? `${emoji} ${status.focus}` : emoji);
+    if (!combined.success) throw new YapError('INVALID', 'Invalid status arguments: focus.');
+    return { ...status, focus: combined.data };
+  }
   if (result.success) return result.data;
   const field = result.error.issues[0]?.path[0];
   const suffix = Object.hasOwn(inputs[tool].shape, field) ? `: ${field}` : '';

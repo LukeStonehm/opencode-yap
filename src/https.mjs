@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { privateDirectory, readRegular } from './files.mjs';
 import { apiHandler, DEFAULT_PORT, request, serverOptions } from './gateway.mjs';
 import { sealedFile } from './pairing.mjs';
+import { forwardLive } from './live.mjs';
 import { YapError } from './protocol.mjs';
 
 export const HTTPS_PORT = 17437;
@@ -36,9 +37,10 @@ function respond(req, res, status, body, type = 'application/octet-stream') {
 
 // Separate from the loopback listener. The gateway has no mailbox or bindings
 // connection and always forwards to the local broker on a fixed operator port.
-export function createGateway({ host, allow, cert, key, brokerPort = DEFAULT_PORT, pairing, home, archive, sha256 }) {
-  if (!privateIP(host) || !allow?.length || !allow.every(privateIP)) {
-    throw new YapError('INVALID', 'Use a private IPv4 address for --host and each required --allow.');
+export function createGateway({ host, allow = [], allowViewer = [], cert, key, brokerPort = DEFAULT_PORT, pairing, home, archive, sha256 }) {
+  const clients = [...allow, ...allowViewer];
+  if (!privateIP(host) || !clients.length || !clients.every(privateIP)) {
+    throw new YapError('INVALID', 'Use private IPv4 addresses for --host and at least one --allow or --allow-viewer.');
   }
   if (!Number.isInteger(brokerPort) || brokerPort < 1 || brokerPort > 65535) {
     throw new YapError('INVALID', 'Invalid loopback broker port.');
@@ -49,28 +51,30 @@ export function createGateway({ host, allow, cert, key, brokerPort = DEFAULT_POR
   if (!leaf.checkIP(host) || Date.now() < leaf.validFromDate.getTime() || Date.now() >= leaf.validToDate.getTime()) {
     throw new YapError('INVALID', 'Expected a current TLS certificate covering the listener IP.');
   }
-  const clients = new Set(allow);
   const pkg = readArchive(archive, sha256);
   const outbox = pairing && privateDirectory(join(home, 'outbox'));
   const url = `http://127.0.0.1:${brokerPort}`;
   const forward = apiHandler((token, tool, args) => request({ url, token }, tool, args));
+  function allowed(req) {
+    const port = req.socket.localPort;
+    const viewer = req.url === '/v1/overview' || req.url === '/v1/live/viewer';
+    return (viewer ? allowViewer : allow).includes(req.socket.remoteAddress) && req.headers.origin === undefined &&
+      (req.headers.host === `${host}:${port}` || (port === 443 && req.headers.host === host));
+  }
   const server = createServer({
     ...serverOptions, key: readRegular(key, 64 * 1024), cert: chain,
     minVersion: 'TLSv1.3', handshakeTimeout: 6000, keepAliveTimeout: 4000,
   }, (req, res) => {
-    const port = req.socket.localPort;
-    if (!clients.has(req.socket.remoteAddress) || req.headers.origin !== undefined ||
-        (req.headers.host !== `${host}:${port}` && !(port === 443 && req.headers.host === host))) {
-      return respond(req, res, 403);
-    }
+    if (!allowed(req)) return respond(req, res, 403);
     if (req.method !== 'GET') return forward(req, res);
     if (pkg && req.url === '/setup/yap.tar.gz') return respond(req, res, 200, pkg, 'application/gzip');
     const id = outbox && /^\/setup\/([a-f0-9]{64})\.sealed$/.exec(req.url)?.[1];
     const bytes = id && sealedFile(outbox, id);
     return bytes ? respond(req, res, 200, bytes) : respond(req, res, 404);
   });
+  forwardLive(server, brokerPort, allowed);
   server.on('connection', socket => {
-    if (!clients.has(socket.remoteAddress)) socket.destroy();
+    if (!clients.includes(socket.remoteAddress)) socket.destroy();
   });
   server.maxConnections = 32;
   server.setTimeout(12000, socket => socket.destroy());

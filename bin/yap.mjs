@@ -13,7 +13,7 @@ const help = `Yap · private messages for named OpenCode sessions
 
 Broker host:
   yap serve [--port 7437]
-  yap gateway --host <private-ip> --allow <peer-ip> --cert <pem> --key <pem>
+  yap gateway --host <private-ip> [--allow <agent-ip>] [--allow-viewer <viewer-ip>] --cert <pem> --key <pem>
               [--port 17437] [--broker-port 7437] [--pairing] [--archive <tgz> --sha256 <hex>]
   yap grant <workspace> <alias> --server <name> (--out <new-file> | --seal) [--rotate]
   yap seal <workspace> <alias> --server <name> --grant <private-file>
@@ -24,8 +24,10 @@ Broker host:
 
 Read-only viewer:
   yap overview <viewer-file> [--before <id>] [--activity-before <id>]
+  yap listen <viewer-file>            Stream viewer refresh hints only
   Viewer files store the broker origin (default ${DEFAULT_URL}).
   Overview prints JSON and exits 2 if the broker rejects the viewer grant.
+  Shared focus includes any status emoji. Member-only detail stays hidden.
   Pending counts unacknowledged messages needing attention. Unanswered counts
   questions without an explicit answer, even after acknowledgement.
 
@@ -39,9 +41,11 @@ Each participating host:
   yap mcp                             Run the stdio adapter
 
 YAP_HOME selects the private data directory. Serve binds only to 127.0.0.1.
-Repeat --allow for each peer. Use NODE_EXTRA_CA_CERTS for a private HTTPS certificate.
+Allow at least one peer. Repeat each flag by role; use both on a dual-role host.
+Use NODE_EXTRA_CA_CERTS for a private HTTPS certificate.
 Pair prints a public key; seal or grant --seal reads it on stdin. Repeat pair to bind.
-Watch only prints a definition.
+Watch prints an MCP event definition with five-minute reconciliation. --every selects a timer.
+The adapter connects for presence after a bound session's first successful call.
 `;
 
 const string = { type: 'string' };
@@ -49,7 +53,7 @@ const flag = { type: 'boolean' };
 const commands = {
   serve: [0, { port: string }],
   gateway: [0, {
-    host: string, allow: { ...string, multiple: true }, cert: string, key: string,
+    host: string, allow: { ...string, multiple: true }, 'allow-viewer': { ...string, multiple: true }, cert: string, key: string,
     port: string, 'broker-port': string, pairing: flag, archive: string, sha256: string,
   }],
   grant: [2, { server: string, out: string, seal: flag, rotate: flag }],
@@ -59,6 +63,7 @@ const commands = {
   viewer: [2, { out: string, url: string, rotate: flag }],
   'revoke-viewer': [2, {}],
   overview: [1, { before: string, 'activity-before': string }],
+  listen: [1, {}],
   config: [0, { ca: string }],
   bind: [2, { url: string, replace: flag }],
   pair: [3, { server: string, url: string, replace: flag }],
@@ -155,13 +160,13 @@ async function main([command, ...args]) {
     const command = [process.execPath, fileURLToPath(import.meta.url), 'mcp'];
     const environment = { YAP_HOME: home };
     if (values.ca) environment.NODE_EXTRA_CA_CERTS = resolve(values.ca);
-    return print({ mcp: { servers: { yap: { type: 'local', command, environment } } } });
+    return print({ mcp: { servers: { yap: { type: 'local', protocol: '2026-07-28', command, environment } } } });
   }
   if (command === 'gateway') {
     const { createGateway, HTTPS_PORT } = await import('../src/https.mjs');
     const port = number(values.port ?? HTTPS_PORT, 65535);
     const brokerPort = number(values['broker-port'] ?? DEFAULT_PORT, 65535);
-    const gateway = createGateway({ ...values, home, brokerPort });
+    const gateway = createGateway({ ...values, allowViewer: values['allow-viewer'], home, brokerPort });
     return listen(gateway, values.host, port, 'https');
   }
   if (command === 'seal') {
@@ -173,6 +178,15 @@ async function main([command, ...args]) {
   if (['serve', 'grant', 'revoke', 'coordinator', 'viewer', 'revoke-viewer'].includes(command)) {
     return broker(command, a, b, values);
   }
+  if (command === 'listen') {
+    const { readViewer } = await import('../src/viewer.mjs');
+    const { follow } = await import('../src/follow.mjs');
+    const viewer = readViewer(a);
+    return follow(viewer, 'viewer', event => {
+      if (event === 'rejected') process.exitCode = 2;
+      process.stdout.write(`${event}\n`);
+    });
+  }
   if (command === 'overview') {
     const page = {};
     if (values.before !== undefined) page.before = cursor(values.before);
@@ -183,7 +197,7 @@ async function main([command, ...args]) {
   const routes = new Bindings(home);
   if (command === 'mcp') {
     const { serveMcp } = await import('../src/mcp.mjs');
-    return serveMcp((call) => routes.call(call));
+    return serveMcp((call, observe) => routes.call(call, observe), routes);
   }
   try {
     if (command === 'list') return print(routes.list());

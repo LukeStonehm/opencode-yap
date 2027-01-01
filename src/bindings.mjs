@@ -106,7 +106,7 @@ export class Bindings {
     return { unbound: result.changes === 1 };
   }
 
-  async call({ sessionID, tool, args }) {
+  async call({ sessionID, tool, args }, observe) {
     const binding = this.get(sessionID);
     if (tool === 'status' && args.state === 'stopped') {
       // Disarm existing watches even if the broker is offline or the operator
@@ -115,6 +115,14 @@ export class Bindings {
         .run(randomUUID(), sessionID, binding.token);
     }
     const result = await request(binding, tool, args);
+    // Presence is best-effort. A local unbind or socket failure after a
+    // committed send must never discard its delivery receipt.
+    if (observe) {
+      try {
+        const current = this.get(sessionID);
+        if (current.token === binding.token && current.url === binding.url) observe(current);
+      } catch { /* Recheck on the next authenticated call. */ }
+    }
     if (tool === 'inbox' && args.wakeSince !== undefined) {
       result.watchVersion = this.get(sessionID).watchVersion;
     }

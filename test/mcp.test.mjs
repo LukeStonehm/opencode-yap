@@ -3,12 +3,12 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 
 async function connect(t) {
   const home = await mkdtemp(join(tmpdir(), 'yap-mcp-'));
-  const client = new Client({ name: 'test', version: '1' });
+  const client = new Client({ name: 'test', version: '1' }, { versionNegotiation: { mode: { pin: '2026-07-28' } } });
   t.after(async () => {
     await client.close();
     await rm(home, { recursive: true, force: true });
@@ -39,6 +39,7 @@ test('stdio advertises five strict tools and routes each call by session', async
   assert.deepEqual(tools.map(tool => tool.name).sort(), ['inbox', 'send', 'status', 'thread', 'who']);
   for (const { inputSchema } of tools) assert.equal(inputSchema.additionalProperties, false);
   assert.deepEqual(tools.find(tool => tool.name === 'send').inputSchema.required, ['to', 'text']);
+  assert.equal(tools.find(tool => tool.name === 'status').inputSchema.properties.emoji.type, 'string');
 
   const rows = [
     ['ses_A-1', 'who', {}, {}],
@@ -46,6 +47,8 @@ test('stdio advertises five strict tools and routes each call by session', async
     ['ses_A-1', 'inbox', {}, { after: 0, limit: 20, summary: false }],
     ['ses_B_2', 'thread', { id: 9 }, { id: 9, after: 0, limit: 20 }],
     ['ses_A-1', 'status', { state: 'busy' }, { state: 'busy', detail: '' }],
+    ['ses_A-1', 'status', { state: 'available', emoji: '👩🏽‍💻', focus: ' Testing ' },
+      { state: 'available', detail: '', focus: '👩🏽‍💻 Testing' }],
   ];
   await Promise.all(rows.map(async ([sessionID, tool, args, expected]) => {
     const result = await client.callTool({ name: tool, arguments: args, _meta: meta(sessionID) });
@@ -70,6 +73,9 @@ test('stdio rejects missing or malformed identity and invalid arguments before d
   for (const [name, args] of [
     ['who', { sessionID: 'ses_other' }], ['send', { to: 'A', text: 'hi', 'private field': true }],
     ['inbox', { limit: 26 }], ['thread', { id: 0 }], ['status', { state: 'private value' }],
+    ['status', { state: 'available', emoji: 'private' }],
+    ['status', { state: 'available', emoji: '🧪🧪' }],
+    ['status', { state: 'available', emoji: '🧪', focus: 'x'.repeat(139) }],
     ['grant', {}],
   ]) {
     const result = await client.callTool({ name, arguments: args, _meta: valid });
@@ -85,6 +91,8 @@ test('stdio returns safe domain errors and hides unexpected diagnostics', async 
     ['ses_unbound', 'UNBOUND: Bind first.'], ['ses_fault', 'UNAVAILABLE: Yap call failed.'],
   ]) {
     const result = await client.callTool({ name: 'who', _meta: meta(id) });
-    assert.deepEqual(result, { isError: true, content: [{ type: 'text', text }] });
+    assert.equal(result.isError, true);
+    assert.deepEqual(result.content, [{ type: 'text', text }]);
+    assert.doesNotMatch(JSON.stringify(result), /private diagnostic/);
   }
 });

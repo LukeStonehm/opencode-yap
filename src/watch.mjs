@@ -38,11 +38,12 @@ if (!ids.size) return { state: next };
 return { state: next, send: { prompt: 'Yap inbox IDs: ' + [...ids].join(', ') } };
 `.trim();
 
-export function watchDefinition({ workspace, alias, watchVersion, every = '5 minutes', expires = 'in 8 hours', after = 0 }) {
+export function watchDefinition({ workspace, alias, watchVersion, every, expires = 'in 8 hours', after = 0 }) {
   if (!Number.isSafeInteger(after) || after < 0) throw new RangeError('Invalid inbox cursor.');
   return {
     name: `Yap inbox: ${workspace}/${alias}`,
-    trigger: { type: 'every', every },
+    trigger: every ? { type: 'every', every }
+      : { type: 'event', server: 'yap', event: 'inbox.changed', args: { watchVersion } },
     action: { type: 'code', code, args: { workspace, alias, watchVersion } },
     state: { after, threads: [] },
     expires,

@@ -94,6 +94,32 @@ export class Mailbox {
     this.#db.close();
   }
 
+  // data_version covers the operator CLI's independent connection; total_changes
+  // covers this broker. No database writes or mail scans on quiet heartbeats.
+  liveRevision() {
+    return this.#db.prepare(`SELECT data_version || ':' || total_changes() AS value FROM pragma_data_version`).get().value;
+  }
+
+  liveKeys(workspace) {
+    return this.#db.prepare('SELECT alias, hex(tokenHash) AS key FROM members WHERE workspace = ? AND tokenHash IS NOT NULL')
+      .all(workspace);
+  }
+
+  // Upgrade authentication and subsequent checks never advance seenAt or ack.
+  // Only watch-eligible changes to this member's own inbox can signal it.
+  liveState(viewer, hash) {
+    if (viewer) {
+      const row = this.#db.prepare('SELECT workspace FROM viewers WHERE tokenHash = ?').get(hash);
+      return row && this.#report(row.workspace, {});
+    }
+    return this.#db.prepare(`
+      SELECT workspace, alias, state,
+        (SELECT id FROM messages WHERE workspace = p.workspace AND recipient = p.alias
+          AND id > p.ack AND ${actionable} ORDER BY id DESC LIMIT 1) AS latest
+      FROM members p WHERE tokenHash = ?
+    `).get(hash);
+  }
+
   // Lock before authentication and any read/check/write sequence, even across processes.
   #transaction(work, readOnly = false) {
     this.#db.exec(readOnly ? 'BEGIN' : 'BEGIN IMMEDIATE');
