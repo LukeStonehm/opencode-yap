@@ -23,7 +23,8 @@ const work = {
 const data = {
   workspace: 'test/site', coordinator: 'Lead',
   agents: [{ alias: 'QA', state: 'away', seenAt: 101, pending: 2, unanswered: 4, lastBlockerAt: null,
-    focus: 'Test draft', focusAt: 100, presence: 'unknown' }],
+    focus: 'Test draft', focusAt: 100, presence: 'unknown',
+    watch: 'unknown', watchCheckedAt: null, watchDuplicate: false }],
   work: [{ ...work, id: 8, title: 'New draft', evidence: '', link: '' }, work],
   activity: [{ id: 9, workId: 7, title: work.title, actor: 'QA', assignee: 'QA', state: 'blocked', createdAt: 102 }],
   nextBefore: 7, nextActivityBefore: 9,
@@ -51,16 +52,18 @@ async function host(t, config = paths, streams) {
   const { default: setup } = await import(pathToFileURL(join(dir, 'init.ts')));
   const calls = [];
   let panel, version = 0, output;
-  let sessionId = 'ses_other', state = 'visible', visibility;
+  let sessionId = 'ses_other', state = 'visible', visibility, routeChanged;
+  streams ??= [];
   const services = {
     App: {
       Platform: 'macos', Route: () => ({ sessionId }),
+      RouteChanged: { Connect: handler => { routeChanged = handler; } },
       VisibilityChanged: { Connect: handler => { visibility = handler; } },
     },
     Layout: { PanelState: id => { assert.equal(id, 'overview'); return state; } },
-    System: { Now: () => 200 + calls.length },
+    System: { Now: () => Date.now() },
     I18n: { Date: ms => `time-${ms}` },
-    Process: { Spawn: streams && (spec => {
+    Process: { Spawn: spec => {
       const child = {
         spec, Kill() { this.killed = true; },
         Output: { Connect(handler) { child.output = handler; } },
@@ -68,7 +71,7 @@ async function host(t, config = paths, streams) {
       };
       streams.push(child);
       return child;
-    }), async RunAsync(spec) {
+    }, async RunAsync(spec) {
       calls.push(spec);
       if (output instanceof Error) throw output;
       if (typeof output === 'function') return output(spec);
@@ -81,6 +84,7 @@ async function host(t, config = paths, streams) {
     CreateSignal: () => ({ Fire: () => version++, Version: () => version }),
     AddPanel: spec => { panel = spec; },
   });
+  t.after(() => panel.onClose({ sessionId }));
   let tree, last;
   const view = { Memo(key, revision, build) {
     if (revision !== last) tree = build();
@@ -91,8 +95,7 @@ async function host(t, config = paths, streams) {
   const nodes = node => [node, ...(node.children ?? []).filter(Boolean).flatMap(nodes)];
   const control = (kind, label) => nodes(render()).find(n => n.kind === kind && (!label || n.label === label));
   return {
-    auto: checked => control('checkbox').onChange({ checked }),
-    route: id => { sessionId = id; },
+    route: id => { sessionId = id; routeChanged(); },
     result: value => { output = value; },
     visible: value => visibility(value),
     layout: value => { state = value; },
@@ -103,7 +106,6 @@ async function host(t, config = paths, streams) {
     tab: value => control('tabs').onChange({ value }),
     page: value => control('select', 'Page').onChange({ value }),
     choose(value, result) { output = result; return control('select', 'Workspace').onChange({ value }); },
-    refresh(result = success()) { output = result; return control('button').onPress(); },
   };
 }
 
@@ -121,9 +123,8 @@ test('only process capability; missing and relative local paths cannot launch', 
   assert.match(readFileSync(new URL('plugin.toml', desktop), 'utf8'), /^capabilities = \["process"\]$/m);
   for (const config of [null, ...Object.keys(paths).map(key => ({ ...paths, [key]: './local' }))]) {
     const p = await host(t, config);
-    assert.equal(p.control('button').disabled, true);
+    assert.equal(p.control('button'), undefined);
     await p.open();
-    await p.refresh();
     assert.deepEqual(p.calls, []);
   }
 });
@@ -133,42 +134,71 @@ test('workspace choices require distinct names, private file paths and absolute 
     [site, { ...game, viewer: site.viewer }], [{ ...site, workspace: '../work' }],
     [{ ...site, viewer: 'relative' }], [{ ...site, ca: 'relative' }], [null]]) {
     const p = await host(t, { ...multi, workspaces });
-    await p.refresh();
-    assert.equal(p.control('button').disabled, true);
+    await p.open();
+    assert.equal(p.control('button'), undefined);
     assert.deepEqual(p.calls, []);
   }
 });
 
-test('opening a visible panel loads once without polling or consuming a pending page change', async t => {
+test('opening Yap loads once and starts live updates without controls or a refresh timestamp', async t => {
   t.mock.timers.enable({ apis: ['setInterval'] });
-  const p = await host(t);
+  const streams = [];
+  const p = await host(t, paths, streams);
   p.layout('selected');
   await p.open();
-  p.layout('visible');
   assert.equal(p.calls.length, 0);
+  p.layout('visible');
   const first = Promise.withResolvers();
   const loading = p.open(() => first.promise);
   assert.match(p.screen(), /Loading workspace/);
+  assert.match(p.screen(), /Connecting/);
   await p.open();
   assert.equal(p.calls.length, 1);
   first.resolve(success());
   await loading;
   assert.match(p.screen(), /Test draft/);
-  assert.equal(p.control('checkbox').checked, false);
-  p.tab('Activity');
-  p.tab('Work');
-  t.mock.timers.tick(180_000);
-  assert.equal(p.calls.length, 1);
-  p.page('older');
-  await p.open();
-  assert.equal(p.calls.length, 1);
-  p.page('current');
+  assert.equal(p.control('checkbox'), undefined);
+  assert.equal(p.control('button'), undefined);
+  assert.doesNotMatch(p.screen(), /Updated time-|Live updates|Refresh/);
+  assert.equal(streams.length, 1);
+  await streams[0].output('stdout', 'ready');
+  assert.match(p.screen(), /Connected/);
+  assert.match(p.screen(), /"text":"●","color":"status-success"/);
+  streams[0].output('stdout', 'offline');
+  assert.match(p.screen(), /Reconnecting/);
+  assert.doesNotMatch(p.screen(), /Connected/);
+  await streams[0].output('stdout', 'ready');
+  assert.match(p.screen(), /Connected/);
   p.close();
+  assert.equal(streams[0].killed, true);
   await p.open(new Error('offline'));
   assert.match(p.screen(), /Stale/);
-  assert.equal(p.calls.length, 2);
-  await p.refresh();
+  assert.match(p.screen(), /Offline/);
+  await p.open();
   assert.doesNotMatch(p.screen(), /Stale/);
+  assert.equal(streams.length, 2);
+});
+
+test('a tab focused before it becomes visible connects on first display and retries a dropped listener', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'] });
+  const streams = [];
+  const p = await host(t, paths, streams);
+  p.layout('selected');
+  await p.open();
+  t.mock.timers.tick(1000);
+  assert.equal(p.calls.length, 0);
+  p.layout('visible');
+  t.mock.timers.tick(1000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(p.calls.length, 1);
+  await streams[0].output('stdout', 'ready');
+  streams[0].exit({ code: 1 });
+  assert.match(p.screen(), /Reconnecting/);
+  t.mock.timers.tick(29_000);
+  assert.equal(streams.length, 1);
+  t.mock.timers.tick(1000);
+  await streams[1].output('stdout', 'ready');
+  assert.match(p.screen(), /Connected/);
 });
 
 test('switching restores only the selected workspace’s data, cursors, tab and details', async t => {
@@ -184,13 +214,11 @@ test('switching restores only the selected workspace’s data, cursors, tab and 
   await p.open(first);
   assert.equal(p.calls[0].env.NODE_EXTRA_CA_CERTS, site.ca);
   p.tab('Work');
-  p.page('older');
-  await p.refresh(first);
+  await p.page('older');
   p.details(1);
   assert.match(p.screen(), /Test log/);
   p.tab('Activity');
-  p.page('older');
-  await p.refresh(first);
+  await p.page('older');
   const loading = p.choose(game.workspace, second);
   assert.equal(p.calls.length, 4);
   assert.equal(selector().value, game.workspace);
@@ -204,19 +232,17 @@ test('switching restores only the selected workspace’s data, cursors, tab and 
   assert.deepEqual(p.calls.at(-1).env, {});
   p.tab('Work');
   assert.doesNotMatch(p.screen(), /Test log/);
-  await p.refresh(first);
+  await p.open(first);
   assert.match(p.screen(), /Workspace mismatch/);
   assert.doesNotMatch(p.screen(), /draft|Lead|QA|time-/);
   const returning = p.choose(site.workspace, first);
   assert.equal(p.calls.length, 6);
   assert.equal(p.control('tabs').value, 'Activity');
   assert.match(p.screen(), /Event #9/);
-  assert.match(p.screen(), /time-203/);
   assert.doesNotMatch(p.screen(), /mismatch|GameLead/);
   p.tab('Work');
   assert.match(p.screen(), /Test log/);
   await returning;
-  assert.match(p.screen(), /time-206/);
   assert.deepEqual(p.calls.at(-1).args, [paths.cli, 'overview', site.viewer, '--before', '7', '--activity-before', '9']);
   await p.choose(game.workspace, first);
   assert.doesNotMatch(p.screen(), /time-|GameLead|draft/);
@@ -226,12 +252,12 @@ test('switching restores only the selected workspace’s data, cursors, tab and 
 test('late success, failure and revocation cannot affect another selection or a return visit', async t => {
   const p = await host(t, multi);
   const old = Promise.withResolvers();
-  const pending = p.refresh(() => old.promise);
+  const pending = p.open(() => old.promise);
   const gameRequest = Promise.withResolvers();
   const loading = p.choose(game.workspace, () => gameRequest.promise);
   old.resolve(success({ ...data, workspace: site.workspace }));
   await pending;
-  assert.equal(p.control('button').disabled, true);
+  assert.equal(p.control('button'), undefined);
   assert.doesNotMatch(p.screen(), /Lead|mismatch/);
   const previousVisit = Promise.withResolvers();
   const late = p.choose(site.workspace, () => previousVisit.promise);
@@ -246,52 +272,54 @@ test('late success, failure and revocation cannot affect another selection or a 
   assert.doesNotMatch(p.screen(), /Previous|rejected|Stale/);
 });
 
-test('auto-refresh runs once per minute only for a visible, opted-in session and stops on close', async t => {
+test('one fallback runs only for a visible Yap tab, even across sessions and repeated focus', async t => {
   t.mock.timers.enable({ apis: ['setInterval'] });
-  const p = await host(t, multi);
-  const minute = async (ms = 60_000) => {
+  const streams = [];
+  const p = await host(t, multi, streams);
+  const tick = async (ms = 60_000) => {
     t.mock.timers.tick(ms);
     await new Promise(resolve => setImmediate(resolve));
   };
-  assert.equal(p.control('checkbox').checked, false);
-  await minute();
+  await tick();
   assert.equal(p.calls.length, 0);
-  p.auto(true);
-  p.auto(true);
-  p.result(success({ ...data, workspace: site.workspace }));
-  await minute(59_999);
-  assert.equal(p.calls.length, 0);
-  await minute(1);
-  assert.equal(p.calls.length, 1);
-  assert.match(p.screen(), /Test draft/);
-  for (const state of ['closed', 'listed', 'selected']) {
+  const first = success({ ...data, workspace: site.workspace });
+  await p.open(first);
+  await p.open(first);
+  assert.equal(streams.length, 1);
+  await tick(59_999);
+  assert.equal(p.calls.length, 2);
+  await tick(1);
+  assert.equal(p.calls.length, 3);
+  for (const state of ['listed', 'selected']) {
     p.layout(state);
-    await minute();
+    await tick();
+    assert.equal(streams[0].killed, true);
   }
   p.layout('visible');
   p.visible(false);
-  await minute();
+  await tick();
+  assert.equal(p.calls.length, 3);
   p.visible(true);
+  assert.equal(streams.length, 2);
   p.route('other');
-  assert.equal(p.control('checkbox').checked, false);
-  await minute();
-  assert.equal(p.calls.length, 1);
+  assert.equal(streams[1].killed, true);
+  await tick();
+  assert.equal(p.calls.length, 3);
+  await p.open(first);
+  assert.equal(streams.length, 3);
+  p.close();
+  assert.equal(streams[2].killed, true);
   p.route('ses_other');
-  assert.equal(p.control('checkbox').checked, true);
+  assert.equal(streams.length, 4);
   await p.choose(game.workspace, success({ ...data, workspace: game.workspace }));
-  assert.equal(p.calls.length, 2);
   p.result(success({ ...data, workspace: game.workspace, coordinator: 'Maker' }));
-  await minute();
+  await tick();
   assert.deepEqual(p.calls.at(-1).args, [paths.cli, 'overview', game.viewer]);
   assert.match(p.screen(), /Maker/);
-  p.auto(false);
-  await minute();
-  assert.equal(p.calls.length, 3);
-  p.auto(true);
   p.close();
-  assert.equal(p.control('checkbox').checked, false);
-  await minute();
-  assert.equal(p.calls.length, 3);
+  assert.equal(streams.at(-1).killed, true);
+  await tick();
+  assert.equal(p.calls.length, 6);
 });
 
 test('live updates use one visible viewer, coalesce hints and isolate old streams and denials', async t => {
@@ -301,8 +329,7 @@ test('live updates use one visible viewer, coalesce hints and isolate old stream
   const first = success({ ...data, workspace: site.workspace, agents: [{ ...data.agents[0], presence: 'online' }] });
   await p.open(first);
   assert.match(p.screen(), /Connection: online/);
-  assert.equal(streams.length, 0);
-  p.auto(true);
+  assert.equal(streams.length, 1);
   const [one] = streams;
   assert.deepEqual(one.spec, { program: paths.node, args: [paths.cli, 'listen', paths.viewer],
     env: { NODE_EXTRA_CA_CERTS: paths.ca } });
@@ -312,7 +339,8 @@ test('live updates use one visible viewer, coalesce hints and isolate old stream
   await one.output('stdout', 'ready\n');
   assert.match(p.screen(), /Connected/);
   const pending = Promise.withResolvers();
-  const request = p.refresh(() => pending.promise);
+  p.result(() => pending.promise);
+  const request = one.output('stdout', 'changed');
   one.output('stdout', 'changed');
   one.output('stdout', 'changed');
   p.result(first);
@@ -336,21 +364,19 @@ test('live updates use one visible viewer, coalesce hints and isolate old stream
   p.close();
 });
 
-test('timed reads respect pending page choices, busy state, stale data and viewer revocation', async t => {
+test('timed reads respect page positions, busy state, stale data and viewer revocation', async t => {
   t.mock.timers.enable({ apis: ['setInterval'] });
   const p = await host(t);
   const tick = async () => {
     t.mock.timers.tick(60_000);
     await new Promise(resolve => setImmediate(resolve));
   };
-  await p.refresh();
-  p.auto(true);
+  await p.open();
   p.tab('Work');
-  p.page('older');
-  await tick();
-  assert.equal(p.calls.length, 1);
   const pending = Promise.withResolvers();
-  const loading = p.refresh(() => pending.promise);
+  p.result(() => pending.promise);
+  const loading = p.page('older');
+  assert.equal(p.control('select', 'Page').disabled, true);
   await tick();
   assert.equal(p.calls.length, 2);
   pending.resolve(success());
@@ -364,6 +390,10 @@ test('timed reads respect pending page choices, busy state, stale data and viewe
   await tick();
   assert.match(p.screen(), /rejected viewer/);
   assert.doesNotMatch(p.screen(), /draft|Lead|QA|time-/);
+  p.result(success());
+  await tick();
+  assert.match(p.screen(), /Test draft/);
+  assert.doesNotMatch(p.screen(), /rejected/);
   p.close();
 });
 
@@ -371,9 +401,9 @@ test('late denial evicts only its original cached view, never a newer read', asy
   const p = await host(t, multi);
   const first = success({ ...data, workspace: site.workspace });
   const second = success({ ...data, workspace: game.workspace, coordinator: 'Maker' });
-  await p.refresh(first);
+  await p.open(first);
   const denied = Promise.withResolvers();
-  const pending = p.refresh(() => denied.promise);
+  const pending = p.open(() => denied.promise);
   await p.choose(game.workspace, second);
   denied.resolve({ ok: false, code: 2 });
   await pending;
@@ -384,7 +414,7 @@ test('late denial evicts only its original cached view, never a newer read', asy
   assert.doesNotMatch(p.screen(), /draft|Lead|QA|time-/);
   await recovering;
   const older = Promise.withResolvers();
-  const prior = p.refresh(() => older.promise);
+  const prior = p.open(() => older.promise);
   await p.choose(game.workspace, second);
   await p.choose(site.workspace, first);
   older.resolve({ ok: false, code: 2 });
@@ -393,16 +423,32 @@ test('late denial evicts only its original cached view, never a newer read', asy
   assert.doesNotMatch(p.screen(), /rejected/);
 });
 
-test('manual refresh runs fixed argv; native controls page independently and show inert details', async t => {
+test('event watch checks have independent health, duplicate warnings and scoped diagnostics', async t => {
+  const p = await host(t);
+  const agents = ['active', 'failed', 'delayed', 'unknown'].map((watch, i) => ({
+    ...data.agents[0], alias: `QA${i}`, presence: 'online', watch, watchCheckedAt: i ? null : 87,
+    watchDuplicate: !i,
+  }));
+  await p.open(success({ ...data, agents }));
+  assert.match(p.screen(), /Active watches: 1\/4/);
+  for (const a of agents) assert.ok(p.screen().includes(`Watch: ${a.watch}`));
+  assert.match(p.screen(), /Last watch check: time-87/);
+  assert.match(p.screen(), /Duplicate watch subscriptions/);
+  await p.open(success({ ...data, agents: [{ ...agents[0], watch: 'private-error' }] }));
+  assert.match(p.screen(), /invalid response/);
+  assert.doesNotMatch(p.screen(), /private-error/);
+});
+
+test('fixed CLI arguments; native page selectors load immediately and show inert details', async t => {
   const p = await host(t);
   p.tab('Work');
   p.tab('Overview');
   assert.doesNotMatch(p.screen(), /Press Refresh/);
   assert.equal(p.calls.length, 0);
-  await p.refresh();
+  await p.open();
   const args = [paths.cli, 'overview', paths.viewer];
   assert.deepEqual(p.calls, [{ program: paths.node, args, timeout: 15, env: { NODE_EXTRA_CA_CERTS: paths.ca } }]);
-  for (const field of ['test/site', 'Lead', 'Watches: unknown', 'Away', 'Last contact: time-101',
+  for (const field of ['test/site', 'Lead', 'Watch: unknown', 'Away', 'Last contact: time-101',
     '2 pending', '4 unanswered', 'Test draft', 'Focus updated time-100']) {
     assert.ok(p.screen().includes(field), field);
   }
@@ -416,50 +462,44 @@ test('manual refresh runs fixed argv; native controls page independently and sho
     assert.ok(p.screen().includes(field), field);
   }
   assert.doesNotMatch(p.screen(), /markdown|embed|"interactive":true/);
-  p.page('older');
-  assert.equal(p.calls.length, 1);
-  await p.refresh();
+  await p.page('older');
   assert.deepEqual(p.calls[1].args, [...args, '--before', '7']);
   p.tab('Activity');
   assert.match(p.screen(), /By QA/);
   assert.match(p.screen(), /Event #9/);
   assert.equal(p.control('pill').text, 'Blocked');
-  p.page('older');
-  assert.equal(p.calls.length, 2);
-  await p.refresh();
+  await p.page('older');
   assert.deepEqual(p.calls[2].args, [...args, '--before', '7', '--activity-before', '9']);
-  p.page('latest');
-  await p.refresh();
+  await p.page('latest');
   assert.deepEqual(p.calls[3].args, [...args, '--before', '7']);
 });
 
 test('one request at a time; preserve stale data, clear rejected access and recover', async t => {
   const p = await host(t, { ...paths, ca: '' });
-  const loading = p.refresh();
-  assert.equal(p.control('button').disabled, true);
-  await p.refresh();
+  const loading = p.open();
+  assert.equal(p.control('button'), undefined);
+  await p.open();
   await loading;
   assert.equal(p.calls.length, 1);
   assert.deepEqual(p.calls[0].env, {});
   p.tab('Work');
-  p.page('older');
+  await p.page('older');
   for (const failure of [{ ok: false, code: 1, stderr: 'private' }, { ok: true, stdout: 'private' },
     success({ ...data, nextBefore: '--private' }), new Error('private')]) {
-    await p.refresh(failure);
+    await p.open(failure);
     assert.match(p.screen(), /Stale/);
-    assert.match(p.screen(), /time-201/);
     assert.match(p.screen(), /Test draft/);
     assert.doesNotMatch(p.screen(), /private/);
   }
-  await p.refresh({ ok: false, code: 2, stderr: 'private' });
+  await p.open({ ok: false, code: 2, stderr: 'private' });
   assert.match(p.screen(), /rejected viewer/);
   for (const tab of ['Overview', 'Activity', 'Work']) {
     p.tab(tab);
     assert.doesNotMatch(p.screen(), /test\/site|draft|Lead|QA|time-201|private/);
   }
-  await p.refresh();
+  await p.open();
   assert.deepEqual(p.calls.at(-1).args, [paths.cli, 'overview', paths.viewer]);
-  assert.match(p.screen(), /Updated time-/);
+  assert.match(p.screen(), /Test draft/);
   assert.doesNotMatch(p.screen(), /Stale|rejected/);
 });
 
@@ -507,13 +547,13 @@ test('the panel uses the real CLI without member calls; mail survives outage and
   assert.match(p.screen(), /Inspect a draft/);
   assert.doesNotMatch(p.screen(), /private-text/);
   await new Promise(resolve => server.close(resolve));
-  await p.refresh(run);
+  await p.open(run);
   assert.match(p.screen(), /Stale/);
   await start(port);
-  await p.refresh(run);
+  await p.open(run);
   assert.doesNotMatch(p.screen(), /Stale/);
   db.revokeViewer(address);
-  await p.refresh(run);
+  await p.open(run);
   assert.doesNotMatch(p.screen(), /Inspect a draft/);
   assert.match(p.screen(), /rejected viewer/);
   await p.choose(game.workspace, run);

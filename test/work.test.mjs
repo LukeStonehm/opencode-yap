@@ -51,17 +51,20 @@ test('viewer authentication is separate, revocable and read-only, even across re
   const snapshot = overview();
   const agent = () => overview().agents.find(a => a.alias === 'QA');
   assert.deepEqual(agent(), { alias: 'QA', state: 'busy', seenAt, focus: 'Checking drafts', focusAt: seenAt,
-    pending: 1, unanswered: 1, lastBlockerAt: null });
+    pending: 1, unanswered: 1, lastBlockerAt: null, watch: 'unknown',
+    watchCheckedAt: null, watchObservedAt: null, watchDuplicate: false });
   assert.doesNotMatch(JSON.stringify(snapshot), /private-|token|server|watchVersion/);
   restart();
   assert.deepEqual(overview(), snapshot);
   assert.equal(call(qa, 'inbox').messages[0].id, sent.id);
   assert.equal(agent().pending, 1);
-  call(qa, 'inbox', { ackThrough: sent.id });
-  assert.equal(agent().pending, 0);
+  assert.throws(() => call(qa, 'inbox', { ackIds: [sent.id] }), { code: 'CONFLICT' });
+  assert.equal(agent().pending, 1);
   assert.equal(agent().unanswered, 1);
   call(qa, 'send', { to: 'Lead', kind: 'answer', text: 'Yes', replyTo: sent.id });
   assert.equal(agent().unanswered, 0);
+  assert.equal(agent().pending, 0);
+  call(qa, 'inbox', { ackIds: [sent.id] });
   call(qa, 'send', { to: 'Lead', kind: 'blocker', text: 'private-blocker' });
   const when = agent().lastBlockerAt;
   assert.ok(when > 0);
@@ -162,12 +165,26 @@ test('answering resolves just that question without skipping older mail or expir
   assert.deepEqual(counts('QA'), [1, 0]);
   assert.deepEqual(call(qa, 'inbox', wake).messages.map(m => m.id), [older.id]);
   assert.deepEqual(call(qa, 'inbox').messages.map(m => m.id), [older.id, question.id]);
-  call(qa, 'inbox', { ackThrough: older.id });
-  call(lead, 'inbox', { ackThrough: answer.id });
+  call(qa, 'inbox', { ackIds: [older.id] });
+  call(lead, 'inbox');
+  call(lead, 'inbox', { ackIds: [answer.id] });
   assert.deepEqual(counts('QA'), [0, 0]);
   assert.deepEqual(counts('Lead'), [0, 0]);
   assert.equal(call(qa, 'inbox').messages[0].id, question.id);
   assert.equal(call(qa, 'thread', { id: question.id }).messages.length, 3);
+});
+
+test('acknowledging an assignment only handles the notification', t => {
+  const { lead, qa, call, send, report, set } = lab(t);
+  set('Lead');
+  const { id, work } = send(lead, 'QA', assign);
+  call(qa, 'thread', { id });
+  call(qa, 'inbox', { ackIds: [id] });
+  const snapshot = report(lead);
+  assert.equal(snapshot.agents.find(a => a.alias === 'QA').pending, 0);
+  assert.deepEqual(snapshot.work, [work]);
+  assert.equal(snapshot.activity.length, 1);
+  assert.equal(snapshot.work[0].state, 'assigned');
 });
 
 test('coordinator role, assignment snapshots, conflict rollback, review and terminal states', t => {
@@ -205,7 +222,8 @@ test('coordinator role, assignment snapshots, conflict rollback, review and term
   const notices = call(lead, 'inbox', wake).messages;
   assert.deepEqual(notices.map(m => m.id), [blocked.id]);
   assert.doesNotMatch(JSON.stringify(notices), /Test account|private-|Check draft/);
-  call(lead, 'inbox', { ackThrough: blocked.id });
+  call(lead, 'thread', { id: blocked.id });
+  call(lead, 'inbox', { ackIds: [blocked.id] });
   assert.equal(snapshot().agents.find(a => a.alias === 'QA').lastBlockerAt, blocked.work.updatedAt);
   assert.deepEqual(snapshot().work, [blocked.work]);
   assert.doesNotMatch(JSON.stringify(snapshot()), /private-/);

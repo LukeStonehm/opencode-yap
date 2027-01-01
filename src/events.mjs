@@ -2,13 +2,15 @@ import { randomUUID } from 'node:crypto';
 import { EventsExtension } from '@modelcontextprotocol/server/ext/events';
 import { z } from 'zod';
 import { follow } from './follow.mjs';
+import { request } from './gateway.mjs';
+import { reconciliationMs } from './protocol.mjs';
 
 // A subscription has no trusted session metadata. Its opaque selector can
 // filter empty hints, never open a binding or read mail. Only a successful
 // session-authenticated tool call below can establish a member connection.
-export function liveEvents(routes) {
+export function liveEvents(routes, { batchMs = 1500 } = {}) {
   const extension = new EventsExtension();
-  const subscriptions = new Map();
+  const signals = watchSignals(emit, report, batchMs);
   const connections = new Map();
   const destinations = new Map();
   let closed = false;
@@ -19,60 +21,129 @@ export function liveEvents(routes) {
     emitOnly: true, replay: false, delivery: { poll: false, webhook: false },
     match: (_, input, args) => destinations.get(input.eventId) === args.watchVersion,
     onSubscribe({ subscriptionId }, { watchVersion }) {
-      if (closed) return;
-      // Bootstrap via the automation's own session. A periodic check through
-      // that same automation reconciles missed hints with its single cursor.
-      const initial = setTimeout(() => signal(watchVersion), 150);
-      const timer = setInterval(() => signal(watchVersion), 300_000);
-      subscriptions.set(subscriptionId, { watchVersion, initial, timer });
+      if (!closed) signals.add(subscriptionId, watchVersion);
     },
-    onUnsubscribe({ subscriptionId }) { remove(subscriptionId); },
+    onUnsubscribe({ subscriptionId }) { signals.remove(subscriptionId); },
   });
 
-  function remove(id) {
-    const sub = subscriptions.get(id);
-    if (!sub) return;
-    clearTimeout(sub.initial);
-    clearInterval(sub.timer);
-    subscriptions.delete(id);
-  }
-
-  async function signal(version) {
-    if (![...subscriptions.values()].some(s => s.watchVersion === version)) return;
+  async function emit(version) {
     const eventId = randomUUID();
     destinations.set(eventId, version);
     try { await event.emit({ eventId, data: {} }); }
-    catch { /* A disconnected stream reconciles on its next subscription. */ }
     finally { destinations.delete(eventId); }
   }
 
-  function observe(binding) {
+  // Only an authenticated connection can report. Serialize observations
+  // without making inbox reads or delivery wait for diagnostics.
+  function report(version, outcome, duplicate) {
+    const connection = [...connections.values()].find(c => c.watchVersion === version);
+    if (!connection) return;
+    connection.reporting = (connection.reporting ?? Promise.resolve()).then(() => {
+      if (!closed && connection.current()) return request(connection.binding, 'watch', { outcome, duplicate });
+    }).catch(() => {}); // A lost report ages out at the broker.
+  }
+
+  function observe(binding, checked) {
     if (closed) return;
     const { sessionID, watchVersion } = binding;
     const prior = connections.get(sessionID);
-    if (prior?.watchVersion === watchVersion) return;
-    prior?.stop();
-    function current() {
-      try {
-        if (routes.get(sessionID).watchVersion === watchVersion) return true;
-      } catch { /* unbound */ }
-      if (connections.get(sessionID)?.watchVersion === watchVersion) connections.delete(sessionID);
-      return false;
+    if (prior?.watchVersion !== watchVersion) {
+      prior?.stop();
+      function current() {
+        try {
+          if (routes.get(sessionID).watchVersion === watchVersion) return true;
+        } catch { /* unbound */ }
+        if (connections.get(sessionID)?.watchVersion === watchVersion) connections.delete(sessionID);
+        return false;
+      }
+      const stop = follow(binding, 'member', hint => {
+        if (hint === 'rejected') connections.delete(sessionID);
+        signals.hint(watchVersion, hint);
+      }, current);
+      connections.set(sessionID, { binding, watchVersion, current, stop });
     }
-    const stop = follow(binding, 'member', hint => {
-      if (hint === 'rejected') connections.delete(sessionID);
-      // A proxy can allow inbox reads while denying upgrades. Signalling on
-      // rejection would turn that successful read into another failed upgrade.
-      if (hint === 'ready' || hint === 'changed') signal(watchVersion);
-    }, current);
-    connections.set(sessionID, { watchVersion, stop });
+    if (checked) signals.checked(watchVersion);
   }
 
   function close() {
     closed = true;
-    for (const id of subscriptions.keys()) remove(id);
+    signals.close();
     for (const { stop } of connections.values()) stop();
     connections.clear();
   }
   return { extension, observe, close };
+}
+
+// Group empty hints per selector. Neither the scheduler nor diagnostics ever
+// receive a grant, message, workspace name or inbox cursor.
+export function watchSignals(emit, report, batchMs) {
+  const subscriptions = new Map();
+  const channels = new Map();
+
+  function add(id, version) {
+    if (subscriptions.has(id)) return;
+    let channel = channels.get(version);
+    if (!channel) {
+      channel = { version, count: 0 };
+      channel.timer = setInterval(() => signal(channel), reconciliationMs);
+      channels.set(version, channel);
+    }
+    channel.count++;
+    subscriptions.set(id, channel);
+    channel.initial ??= setTimeout(() => signal(channel), 150);
+  }
+
+  function remove(id) {
+    const channel = subscriptions.get(id);
+    if (!channel) return;
+    subscriptions.delete(id);
+    if (--channel.count) return;
+    clearTimeout(channel.initial);
+    clearTimeout(channel.batch);
+    clearTimeout(channel.pending);
+    clearInterval(channel.timer);
+    channels.delete(channel.version);
+    report(channel.version, 'ended', false);
+  }
+
+  async function signal(channel) {
+    clearTimeout(channel.initial);
+    clearTimeout(channel.batch);
+    channel.initial = channel.batch = undefined;
+    // The generated action has a 30s timeout. More hints must not postpone
+    // failure detection indefinitely. A subsequent check can recover.
+    const failed = () => {
+      clearTimeout(channel.pending);
+      channel.pending = undefined;
+      report(channel.version, 'failed', channel.count > 1);
+    };
+    const pending = channel.pending ??= setTimeout(failed, 45_000);
+    try { await emit(channel.version); }
+    catch {
+      if (channel.count && channel.pending === pending) failed();
+    }
+  }
+
+  function hint(version, kind) {
+    const channel = channels.get(version);
+    if (!channel) return;
+    // Fixed window from the first change. Reconnects and scheduled checks
+    // flush queued changes immediately.
+    if (kind === 'ready') signal(channel);
+    if (kind === 'changed') channel.batch ??= setTimeout(() => signal(channel), batchMs);
+  }
+
+  function checked(version) {
+    const channel = channels.get(version);
+    if (!channel?.pending) return;
+    clearTimeout(channel.pending);
+    channel.pending = undefined;
+    report(version, 'checked', channel.count > 1);
+  }
+
+  function close() {
+    for (const id of subscriptions.keys()) remove(id);
+  }
+
+  return { add, remove, hint, checked, close };
 }

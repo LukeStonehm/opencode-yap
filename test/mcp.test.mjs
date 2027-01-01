@@ -45,6 +45,7 @@ test('stdio advertises five strict tools and routes each call by session', async
     ['ses_A-1', 'who', {}, {}],
     ['ses_B_2', 'send', { to: 'A', text: ' hi ' }, { to: 'A', text: 'hi', kind: 'info', topic: '' }],
     ['ses_A-1', 'inbox', {}, { after: 0, limit: 20, summary: false }],
+    ['ses_A-1', 'inbox', { ackIds: [3, 7] }, { ackIds: [3, 7] }],
     ['ses_B_2', 'thread', { id: 9 }, { id: 9, after: 0, limit: 20 }],
     ['ses_A-1', 'status', { state: 'busy' }, { state: 'busy', detail: '' }],
     ['ses_A-1', 'status', { state: 'available', emoji: '👩🏽‍💻', focus: ' Testing ' },
@@ -76,7 +77,9 @@ test('stdio rejects missing or malformed identity and invalid arguments before d
     ['status', { state: 'available', emoji: 'private' }],
     ['status', { state: 'available', emoji: '🧪🧪' }],
     ['status', { state: 'available', emoji: '🧪', focus: 'x'.repeat(139) }],
-    ['grant', {}],
+    ['watch', { outcome: 'checked', duplicate: false }],
+    ['inbox', { ackIds: [1], wakeSince: 0 }], ['inbox', { ackIds: [1], after: 0 }],
+    ['inbox', { ackThrough: 1 }], ['grant', {}],
   ]) {
     const result = await client.callTool({ name, arguments: args, _meta: valid });
     assert.equal(result.isError, true);

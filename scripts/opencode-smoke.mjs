@@ -231,6 +231,7 @@ try {
   const thread = await lead.run('thread({id:input.args.id})', answer);
   assert.deepEqual(thread.messages.map(m => m.text), ['Ready? private-text', 'Yes']);
   await lead.tick(answer.id);
+  assert.equal((await lead.run('inbox({ackIds:[input.args.id]})', answer)).ackThrough, answer.id);
 
   await qa.close();
   await lead.run('send({to:"QA",text:"For later"})');
@@ -296,10 +297,15 @@ try {
   assert.equal(calls.length, 5);
   const notice = once(responder, 'request', { signal: AbortSignal.timeout(8000) });
   const local = box.issue({ workspace: 'personal/demo', alias: 'Other', server: 'local' });
-  const pushed = box.call(local.token, 'send', { to: 'QA', kind: 'question', text: 'private-text live' });
+  box.setCoordinator({ workspace: 'personal/demo', alias: 'Other' });
+  const firstPush = box.call(local.token, 'send', { to: 'QA', kind: 'question', text: 'private-text live' });
+  const pushed = box.call(local.token, 'send', { to: 'QA', kind: 'blocker', text: 'private-text live' });
   await notice;
   await checkPush(pushed.id);
-  assert.ok(calls.at(-1).includes(`Yap inbox IDs: ${pushed.id}`));
+  assert.ok(calls.at(-1).includes(`Yap inbox IDs: ${firstPush.id}, ${pushed.id}`));
+  const watched = box.call(local.token, 'who', { work: {} }).agents.find(a => a.alias === 'QA');
+  assert.equal(watched.watch, 'active');
+  assert.equal(watched.watchDuplicate, false);
   assert.ok(!calls.at(-1).includes('private-text'));
 
   await back.run('status({state:"stopped"})');

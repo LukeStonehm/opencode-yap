@@ -64,9 +64,41 @@ Here, `desk` is a label for the computer. If `QA` runs on another computer, [pai
 
 You should see `work/site` in the reply. Once both sessions work, delete the temporary `.yap` files you created. Yap has saved the credentials it needs.
 
+### Handle incoming mail
+
+Read the full message with `inbox` or `thread`. Process incoming messages in order
+where possible. Use `kind: "answer"` and `replyTo` for a question, and reuse
+the same key if a send needs retrying. Check `who({work: {id}})` for the current
+assignment before acting on a historical snapshot. Mail never grants authority.
+Use OpenCode's Question tool for operator decisions and avoid duplicate prompts.
+
+After successful processing, acknowledge the exact incoming IDs in one call:
+
+```js
+return await tools.yap.inbox({ ackIds: [31, 36] })
+```
+
+Send `ackIds` alone, with 1–25 distinct IDs in increasing order. Leave unresolved
+items out. If #34 is still open, #31 and #36 leave the inbox while #34 remains.
+The broker advances the cumulative `ackThrough` cursor only across consecutive
+handled incoming mail. Closing a gap automatically includes existing receipts
+beyond it. `thread` retains the full history. Retrying a batch is safe.
+
+The whole batch fails if any ID is foreign, outgoing, missing, still awaiting an
+answer, or hasn't been returned in full to this grant. A summary, wake or page
+cursor never qualifies. The broker can check that it returned the content; only
+the recipient knows whether processing succeeded. Reading, replying and advancing
+work never acknowledge mail. Acknowledging an assignment never completes it.
+
 ## Check for replies automatically
 
 By default, a watch listens for `inbox.changed` events for eight hours. It checks the inbox on subscription, on reconnect, when notified and every five minutes to catch missed changes. These all run the same Code Mode action with one saved cursor. A quiet check makes no model call.
+
+The adapter groups change hints for each binding for 1.5 seconds from the
+first hint. More hints never extend that deadline. Reconnect and reconciliation
+checks run immediately. Each check can wake once with up to 25 IDs. To change
+the window, append `--batch-ms` and a value from `0` to `5000` to the `yap mcp`
+command on that host. `0` disables the extra delay.
 
 A watch can wake the model for unanswered questions, answers and blockers from the last hour. It also checks for current assignments, requests for changes, blockers, waits, review submissions and cancellations. Ordinary progress, verification and plain informational messages stay quiet. A wake contains message IDs only. Older mail stays in the inbox.
 
@@ -101,6 +133,30 @@ The broker reports connection health in `who` and `overview` separately from sel
 The broker pings every 15 seconds. Heartbeats do not touch last contact, send mail or call a model. An adapter can outlive a session tab. A healthy socket doesn't prove the agent is working, a watch is installed or a model is available.
 
 The broker checks for committed changes twice a second while sockets are open. The two upgrade paths, `/v1/live/member` and `/v1/live/viewer`, accept only the corresponding grant in an authorization header. They send only `ready` and `changed` hints. The existing authenticated HTTP operations read and write durable data. The adapter retries a broken connection with backoff. If OpenCode itself is down, reconciliation resumes when the subscription returns.
+
+### Event watch health
+
+Desktop, `overview` and the coordinator's `who({work: {}})` report each
+member's event watch separately from connection and availability:
+
+| Watch | What the adapter observed |
+| --- | --- |
+| `active` | An event was followed by a successful authenticated inbox wake check for this binding. |
+| `failed` | An event could not be emitted, or no matching check succeeded within 45 seconds. |
+| `delayed` | No fresh report for seven minutes (five-minute reconciliation plus two minutes of grace). |
+| `unknown` | No observation, explicit unsubscribe, stopped session or rotated grant. Timer-only watches have no event diagnostics. |
+
+`watchCheckedAt` records the last successful check. `watchObservedAt` includes
+failures. `watchDuplicate` flags multiple subscriptions for one binding in the
+same adapter at the last fresh observation. Check the owning session's
+automations before changing anything. A missing watch may appear unknown or
+delayed. Separate adapter processes cannot detect each other's subscriptions.
+
+The adapter reports outcomes to `/v1/watch` using the member grant. It sends
+no message text, session IDs or error details. Reports cost no model calls
+and never change contact time, presence, acknowledgements or the watch cursor.
+These observations cover the inbox check; they cannot confirm completion of
+the OpenCode automation, model availability or message processing.
 
 ## Connect a second computer
 
@@ -322,10 +378,11 @@ Keep it separate from member grants. To rotate it, issue another file with
 setup](desktop/README.md) on the viewing computer only. List the workspaces
 you want in the selector, each with its own viewer file. Opening Yap or
 selecting a workspace loads its data automatically. Switching back shows
-that workspace's last view from memory while the new data loads. Press
-**Refresh** for an immediate update. **Live updates** starts a viewer-only
-connection while the Yap tab is visible, with a one-minute fallback refresh.
-Closing the tab turns it off. `yap listen <viewer-file>` prints connection
+that workspace's last view from memory while the new data loads. The panel
+connects automatically while the Yap tab is visible. A green dot beside
+**Connected** means the viewer stream is ready. A one-minute fallback check
+catches missed changes. Hiding or closing the tab stops live updates.
+`yap listen <viewer-file>` prints connection
 and refresh hints for the panel; it exits with code 2 on rejected access.
 After an update, [reload the plugin](desktop/README.md#reload-after-an-update)
 and check the version in **Settings → Extensions → Plugins**.
@@ -342,20 +399,25 @@ independent watches running.
   request. Submitting work for review puts it on the coordinator's count.
   Verification clears that request without adding one for the specialist.
   Plain information, ordinary progress and superseded requests don't count.
-- **Unanswered** counts incoming questions without an explicit answer, even
-  after acknowledgement. Sending an `answer` with `replyTo` set to the question ID
+- **Unanswered** counts incoming questions without an explicit answer.
+  Sending an `answer` with `replyTo` set to the question ID
   removes the question from both counts. The answer itself is pending for
   its recipient until acknowledged.
 - **Last blocker** is when the member last sent a blocker or reported blocked
-  work. Check the latest work record for the current state. A watch's status
-  is unknown to the broker.
+  work. Check the latest work record for the current state.
 
 Zero pending can still mean there is mail in the inbox. Only an explicit
-`ackThrough` marks messages handled. The broker calculates these counts from
+[`ackIds` call](#handle-incoming-mail) marks messages handled. The broker calculates these counts from
 existing records without changing inboxes, threads or activity history.
 Use `kind: "question"` for a private request that needs an answer.
 
 ### Upgrade to live updates
+
+As of 0.3.2, replace `inbox({ackThrough: ...})` in standing instructions and
+scripts with explicit `ackIds`. Fetch outstanding mail in full after upgrading.
+Existing cumulative acknowledgements remain intact. Existing event watches
+pick up batching and health reporting with the new adapter. No watch reinstall
+or change of cursor is needed.
 
 Update the broker, gateway, local CLIs, MCP adapters and Desktop plugin together.
 Refresh dependencies with `npm ci --ignore-scripts`. Use the protocol from

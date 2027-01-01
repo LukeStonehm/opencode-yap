@@ -6,6 +6,7 @@ import test from 'node:test';
 import { WebSocket } from 'ws';
 import { createBroker, request } from '../src/gateway.mjs';
 import { follow } from '../src/follow.mjs';
+import { watchGraceMs } from '../src/protocol.mjs';
 import { Mailbox } from '../src/mailbox.mjs';
 
 const workspace = 'work/demo';
@@ -98,6 +99,14 @@ test('available recipients alone get quiet invalidations; revocation and rotatio
   assert.equal((await request(lead, 'send', question)).duplicate, true);
   await wait(recipient, 'ping');
   assert.deepEqual(events, [[true, 'changed']]);
+  const incoming = wait(recipient, 'message');
+  const later = await request(lead, 'send', { to: 'QA', kind: 'blocker', text: 'Later' });
+  await incoming;
+  await request(qa, 'inbox', {});
+  await request(qa, 'inbox', { ackIds: [later.id] });
+  await wait(recipient, 'ping');
+  assert.deepEqual(events, [[true, 'changed'], [true, 'changed']]);
+  assert.equal((await presence()).pending, 1);
   const view = await open(desk, 'viewer');
   const closed = wait(recipient, 'close');
   const next = member('QA', workspace, true);
@@ -160,4 +169,75 @@ test('connection retries after broker shutdown and never follows a redirect', { 
   t.after(off);
   assert.equal(await result.promise, 'offline');
   assert.equal(hits, 1);
+});
+
+test('watch observations are grant scoped; an idle viewer sees expiry without a write', async t => {
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+  let now = start;
+  const box = new Mailbox(':memory:', { now: () => now });
+  const server = createBroker(box, { interval: 10, heartbeat: watchGraceMs * 2 });
+  t.after(() => { server.close(); box.close(); });
+  server.listen(0, '127.0.0.1');
+  await wait(server, 'listening');
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const lead = box.issue({ workspace, alias: 'Lead', server: 'desk' });
+  const grant = { workspace, alias: 'QA', server: 'desk' };
+  const qa = { url, ...box.issue(grant) };
+  const other = box.issue({ ...grant, workspace: personal });
+  const viewer = { url, ...box.issueViewer({ workspace, device: 'desk' }) };
+  box.setCoordinator({ workspace, alias: 'Lead' });
+  const agent = () => box.overview(viewer.token).agents.find(a => a.alias === 'QA');
+  const checked = { outcome: 'checked', duplicate: true };
+  assert.equal(agent().watch, 'unknown');
+  box.call(qa.token, 'inbox', { summary: true, wakeSince: 0 });
+  const { seenAt } = agent();
+  assert.equal(agent().watch, 'unknown');
+  box.recordWatch(other.token, checked);
+  assert.equal(agent().watch, 'unknown');
+  await assert.rejects(request(viewer, 'watch', checked), { code: 'UNAUTHORIZED' });
+  for (const extra of [{ alias: 'Lead' }, { checkedAt: 42 }, { outcome: 'untrusted' }]) {
+    await assert.rejects(request(qa, 'watch', { ...checked, ...extra }), { code: 'INVALID' });
+  }
+  const stream = new WebSocket(`${url.replace('http:', 'ws:')}/v1/live/viewer`, {
+    headers: { Authorization: `Bearer ${viewer.token}` },
+  });
+  t.after(() => stream.terminate());
+  assert.equal(String((await wait(stream, 'message'))[0]), 'ready');
+  const change = wait(stream, 'message');
+  now += 1;
+  const success = now;
+  await request(qa, 'watch', checked);
+  assert.equal(String((await change)[0]), 'changed');
+  assert.equal(agent().watch, 'active');
+  assert.equal(agent().watchDuplicate, true);
+  assert.equal(agent().seenAt, seenAt);
+  assert.equal(agent().watchCheckedAt, success);
+  const revision = box.liveRevision();
+  now += watchGraceMs;
+  t.mock.timers.setTime(now);
+  assert.equal(String((await wait(stream, 'message'))[0]), 'changed');
+  assert.equal(box.liveRevision(), revision);
+  assert.equal(agent().watch, 'delayed');
+  assert.equal(agent().watchDuplicate, false);
+  await request(qa, 'watch', { outcome: 'failed', duplicate: false });
+  assert.equal(agent().watch, 'failed');
+  assert.equal(agent().watchCheckedAt, success);
+  assert.equal(box.call(lead.token, 'who', { work: {} }).agents[1].watch, 'failed');
+  assert.ok(!('watch' in box.call(qa.token, 'who', { work: {} }).agents[1]));
+  assert.ok(!('watch' in box.call(qa.token, 'who').agents[1]));
+  await request(qa, 'watch', checked);
+  assert.equal(agent().watch, 'active');
+  await request(qa, 'watch', { outcome: 'ended', duplicate: false });
+  assert.equal(agent().watch, 'unknown');
+  await request(qa, 'watch', checked);
+  box.call(qa.token, 'status', { state: 'stopped' });
+  await request(qa, 'watch', checked);
+  assert.equal(agent().watch, 'unknown');
+  box.call(qa.token, 'status', { state: 'available' });
+  await request(qa, 'watch', checked);
+  box.issue({ ...grant, rotate: true });
+  await assert.rejects(request(qa, 'watch', checked), { code: 'UNAUTHORIZED' });
+  assert.equal(agent().watch, 'unknown');
+  assert.equal(agent().watchCheckedAt, null);
 });

@@ -47,9 +47,9 @@ async function readBody(req) {
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw invalid(); }
 }
 
-// Overview is a viewer route only. Keep it out of the member tool schemas.
+// Viewer reads and adapter diagnostics are separate from the five tools.
 function isEndpoint(name) {
-  return name === 'overview' || Object.hasOwn(inputs, name);
+  return name === 'overview' || name === 'watch' || Object.hasOwn(inputs, name);
 }
 
 // The loopback broker and private HTTPS listener share routes and size limits.
@@ -79,6 +79,7 @@ export function apiHandler(dispatch) {
 
 export function createBroker(mailbox, options) {
   const server = createServer(serverOptions, apiHandler((token, tool, args) => {
+    if (tool === 'watch') return mailbox.recordWatch(token, args);
     const result = tool === 'overview' ? mailbox.overview(token, args) : mailbox.call(token, tool, args);
     if (result.agents) live.annotate(result);
     return result;

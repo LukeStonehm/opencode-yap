@@ -164,7 +164,7 @@ test('seven quiet watches: 672 real MCP checks over eight simulated hours, zero 
     const inbox = async args => {
       const page = await client.call('inbox', args);
       assert.equal(args.summary, true);
-      assert.equal(args.ackThrough, undefined);
+      assert.equal(args.ackIds, undefined);
       checks++;
       return page;
     };
@@ -343,7 +343,7 @@ test('session routing, offline delivery and private question threads across host
   for (const outsider of [reviewer, builder]) {
     await outsider.denied('thread', { id });
     await outsider.denied('send', { to: 'Lead', kind: 'answer', replyTo: id, text: 'Intrusion' });
-    await outsider.denied('inbox', { ackThrough: id });
+    await outsider.denied('inbox', { ackIds: [id] });
   }
 
   // EOS has never connected, or even bound its session, until now.
@@ -368,7 +368,8 @@ test('session routing, offline delivery and private question threads across host
   const replies = await lead.call('inbox');
   assert.deepEqual(replies.messages.map(m => [m.id, m.replyTo, m.text]), [[sent.id, id, 'Yes']]);
   assert.deepEqual((await other.call('inbox')).messages, []);
-  assert.deepEqual((await recipient.call('inbox', { ackThrough: id })).messages, []);
+  assert.deepEqual(await recipient.call('inbox', { ackIds: [id] }), { acknowledged: 1, ackThrough: id });
+  assert.deepEqual((await recipient.call('inbox')).messages, []);
   const thread = await recipient.call('thread', { id: sent.id });
   assert.deepEqual(thread.messages.map(m => m.id), [id, sent.id]);
   assert.deepEqual((await lead.call('thread', { id })).messages, thread.messages);

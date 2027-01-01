@@ -37,6 +37,13 @@ const work = z.union([
 ]);
 export const overviewSchema = z.strictObject({ before: id.optional(), activityBefore: id.optional() });
 export const viewerAddress = z.strictObject({ workspace, device: name });
+// Adapter diagnostics are never accepted as MCP tool arguments.
+export const watchReport = z.strictObject({
+  outcome: z.enum(['checked', 'failed', 'ended']),
+  duplicate: z.boolean(),
+});
+export const reconciliationMs = 300_000;
+export const watchGraceMs = reconciliationMs + 120_000;
 
 export const inputs = {
   who: z.strictObject({
@@ -54,7 +61,8 @@ export const inputs = {
   inbox: z.strictObject({
     ...page,
     summary: z.boolean().default(false),
-    ackThrough: id.optional(),
+    ackIds: z.array(id).min(1).max(25).refine(ids =>
+      ids.every((value, i) => !i || value > ids[i - 1])).optional(),
     wakeSince: z.int().nonnegative().optional(),
   }),
   thread: z.strictObject({ id, ...page }),
@@ -69,6 +77,10 @@ export const inputs = {
 export function parseInput(tool, args) {
   if (!Object.hasOwn(inputs, tool)) throw new YapError('NOT_FOUND', 'Unknown tool.');
   const result = inputs[tool].safeParse(args);
+  if (result.success && tool === 'inbox' && result.data.ackIds) {
+    if (Object.keys(args).length !== 1) throw new YapError('INVALID', 'Send ackIds alone.');
+    return { ackIds: result.data.ackIds };
+  }
   // Send a single shared line so existing brokers and viewers need no upgrade.
   if (result.success && tool === 'status' && result.data.emoji !== undefined) {
     const { emoji, ...status } = result.data;

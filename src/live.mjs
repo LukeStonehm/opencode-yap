@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { request } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
+import { watchGraceMs } from './protocol.mjs';
 
 const digest = value => createHash('sha256').update(value).digest();
 const viewerPath = '/v1/live/viewer';
@@ -98,13 +99,21 @@ export function attachLive(server, mailbox, { heartbeat = 15_000, interval = 500
     let changed;
     if (client.viewer) {
       annotate(state);
+      // Time alone can make a check overdue, even on an idle workspace.
+      client.deadline = Infinity;
+      for (const agent of state.agents) {
+        if (agent.watch === 'active' || agent.watch === 'failed') {
+          client.deadline = Math.min(client.deadline, agent.watchObservedAt + watchGraceMs);
+        }
+      }
       // Only the public projection can invalidate a viewer, never private text.
       const fingerprint = digest(JSON.stringify(state)).toString('hex');
       changed = client.fingerprint !== fingerprint;
       client.fingerprint = fingerprint;
     } else {
+      // A sparse acknowledgement can expose an older pending ID. It isn't new mail.
       changed = state.latest && state.state === 'available' &&
-        (state.latest !== client.latest || client.state !== state.state);
+        (state.latest > (client.latest ?? 0) || client.state !== state.state);
       client.latest = state.latest;
       client.state = state.state;
     }
@@ -128,7 +137,7 @@ export function attachLive(server, mailbox, { heartbeat = 15_000, interval = 500
           client.stale = stale;
           dirty = true;
         }
-        if (refresh) {
+        if (refresh || now >= client.deadline) {
           update(socket, client, mailbox.liveState(client.viewer, client.hash));
         }
         if (socket.readyState === WebSocket.OPEN && now - client.ping >= heartbeat) {

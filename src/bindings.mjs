@@ -120,7 +120,10 @@ export class Bindings {
     if (observe) {
       try {
         const current = this.get(sessionID);
-        if (current.token === binding.token && current.url === binding.url) observe(current);
+        if (current.token === binding.token && current.url === binding.url) {
+          observe(current, tool === 'inbox' && args.wakeSince !== undefined &&
+            current.watchVersion === binding.watchVersion && result.state !== 'stopped');
+        }
       } catch { /* Recheck on the next authenticated call. */ }
     }
     if (tool === 'inbox' && args.wakeSince !== undefined) {

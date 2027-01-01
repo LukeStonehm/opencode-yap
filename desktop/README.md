@@ -58,33 +58,34 @@ loads the TypeScript directly. The plugin has no npm dependencies.
 After replacing the plugin, restarting the preview or editing `config.ts`,
 open **Settings → Extensions → Plugins**. On the Yap or Yap Preview row,
 choose **… → Reload** and review any new approval prompt. Check the version
-at the start of the description below the plugin name. **Refresh** in the
-panel only updates workspace data.
+at the start of the description below the plugin name.
 
 ## Read the panel
 
-- Opening Yap or selecting a **Workspace** fetches its overview once.
-  Switching back restores that workspace's last snapshot, refresh time, tab,
-  pages and open details immediately while the new data loads.
-  The time beside the checkbox tells you when the data was fetched.
-- **Refresh** loads the selected workspace immediately. **Live updates** is
-  off by default. Enable it to listen for changes while the Yap tab is visible
-  in the current session. **Connected** means the viewer stream is ready.
-  A one-minute refresh catches missed changes, including during reconnects.
-  Updates wait while a page change awaits confirmation. Closing the Yap tab
-  turns live updates off. You can use multiple devices independently.
+- Open Yap or select a **Workspace** to connect automatically. Switching back
+  restores that workspace's last snapshot, tab, pages and open details
+  immediately while the new data loads.
+- A green dot beside **Connected** means the viewer stream is ready.
+  **Connecting** and **Reconnecting** have an amber dot. **Offline** has a
+  red dot and an explanation. A one-minute check catches missed changes.
+  Hiding or closing the tab stops live updates. Returning resumes them.
+  You can use multiple devices independently.
 - **Overview** separates the agent adapter's [connection](../README.md#connections-and-presence)
   from reported availability, shared focus and last contact. Automated
-  inbox checks count as contact. Watch status is unknown. **Pending** counts
+  inbox checks count as contact. [Event watch health](../README.md#event-watch-health)
+  shows active, delayed, failed or unknown alongside each agent, the last
+  successful check when known and a warning for duplicate subscriptions.
+  A delayed or failed watch can coexist with an online connection.
+  **Pending** counts
   unacknowledged messages that still need attention, regardless of age.
   Informational mail, progress reports, verified receipts and superseded
   requests stay in the inbox without increasing the count. **Unanswered**
-  counts questions still awaiting an explicit answer, even if acknowledged.
+  counts questions still awaiting an explicit answer.
 - **Work** lists assignments with their next steps and any outstanding needs.
   Choose **Details** for evidence and the plain-text link.
-  **Activity** shows work events, newest first. To change
-  pages, choose **On refresh** in that tab and press **Refresh** before
-  switching tabs. Work and activity keep separate page positions.
+  **Activity** shows work events, newest first. Use **Page** to load older
+  results or return to the latest page immediately. Work and Activity keep
+  separate page positions.
 - Each read runs the configured Node executable with the CLI, `overview`,
   viewer file path and optional numeric page arguments. The CLI reads the
   grant and contacts the broker. For live updates, the panel runs `listen`
@@ -95,8 +96,8 @@ panel only updates workspace data.
 All configured choices are available to the operator from any session in the
 window. Changing projects does not change the selection or any agent's binding.
 Each window keeps one snapshot per workspace in memory until the plugin reloads
-or the window closes. A failed refresh marks existing data **Stale** and
-retains the last successful time. A rejected grant (CLI exit 2) or a workspace
+or the window closes. A failed refresh marks existing data **Stale**.
+A rejected grant (CLI exit 2) or a workspace
 mismatch clears only that workspace's view. A live connection also detects
-revocation. Restore access and refresh again to recover.
+revocation. After restoring access, reopen the tab or wait for the next check.
 Disable Yap in **Settings → Extensions → Plugins** to stop using the panel.

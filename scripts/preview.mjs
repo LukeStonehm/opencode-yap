@@ -25,6 +25,8 @@ function sample(workspace, alias, tester, title, next) {
   box.setCoordinator({ workspace, alias });
   box.call(lead, 'status', { state: 'available', emoji: '👀', focus: 'Review submissions' });
   box.call(qa, 'status', { state: 'busy', emoji: '🧪', focus: title });
+  box.recordWatch(lead, { outcome: 'checked', duplicate: false });
+  box.recordWatch(qa, { outcome: 'failed', duplicate: false });
   const send = (token, to, key, work) => box.call(token, 'send', { to, key, text: 'Preview only', work }).work;
   let item = send(lead, tester, 'start', { action: 'assign', title, next });
   return {
@@ -96,7 +98,7 @@ try {
       console.log('Demo complete. Press Ctrl+C to exit.');
       return;
     }
-    console.log(++step === 1 ? 'Ready for review. Refresh work/site.' : 'Verified. Refresh work/site.');
+    console.log(++step === 1 ? 'work/site: Ready for review.' : 'work/site: Verified.');
   });
   await new Promise(done => {
     for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, done);

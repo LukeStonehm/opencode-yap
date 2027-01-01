@@ -171,6 +171,7 @@ test('WSS keeps peer, host, TLS and role checks; listen streams only viewer hint
     const viewerOnly = await start(...gateway, '--allow-viewer', local, '--broker-port', new URL(broker).port);
     const agentOnly = await start(...flags, '--broker-port', new URL(broker).port);
     assert.equal((await call(`${viewerOnly}/v1/who`, { method: 'POST' })).status, 403);
+    assert.equal((await call(`${viewerOnly}/v1/watch`, { method: 'POST' })).status, 403);
     assert.equal((await call(`${viewerOnly}/setup/yap.tar.gz`)).status, 403);
     assert.equal((await call(`${agentOnly}/v1/overview`, { method: 'POST' })).status, 403);
     const member = join(root, 'lead.yap');

@@ -10,6 +10,8 @@ type Settings = {
 };
 type Agent = {
   presence: 'online' | 'stale' | 'offline' | 'unknown';
+  watch: 'active' | 'delayed' | 'failed' | 'unknown';
+  watchCheckedAt: Time; watchDuplicate: boolean;
   alias: string; state: string; seenAt: Time; pending: number; unanswered: number;
   lastBlockerAt: Time; focus: string; focusAt: Time;
 };
@@ -58,7 +60,8 @@ function parse(stdout: string): Snapshot {
     (s.nextActivityBefore !== null && !id(s.nextActivityBefore)) ||
     !s.agents.every(a => [a.alias, a.state, a.focus].every(text) &&
       ['online', 'stale', 'offline', 'unknown'].includes(a.presence) &&
-      [a.seenAt, a.lastBlockerAt, a.focusAt].every(time) &&
+      ['active', 'delayed', 'failed', 'unknown'].includes(a.watch) && typeof a.watchDuplicate === 'boolean' &&
+      [a.seenAt, a.lastBlockerAt, a.focusAt, a.watchCheckedAt].every(time) &&
       [a.pending, a.unanswered].every(n => Number.isSafeInteger(n) && n >= 0)) ||
     !s.work.every(w => item(w) && id(w.version) && Number.isSafeInteger(w.updatedAt) &&
       [w.link, w.next, w.waitingOn, w.evidence].every(text)) ||
@@ -96,7 +99,7 @@ function card(title: string, state: string, children: UiNode[]) {
 
 function emptyView() {
   return {
-    snapshot: null as Snapshot | null, refreshed: null as Time, failure: '',
+    snapshot: null as Snapshot | null, failure: '',
     tab: 'Overview', selected: null as number | null,
     before: null as number | null, activityBefore: null as number | null,
   };
@@ -118,7 +121,6 @@ export default plugin.defineWindow(ctx => {
   let active = entries[0] ?? { workspace: '', viewer: '', ...emptyView() };
   let generation = 0;
   let busy = false;
-  let page = 'current';
 
   function switchWorkspace(value?: string) {
     const entry = entries.find(item => item.workspace === value);
@@ -127,48 +129,74 @@ export default plugin.defineWindow(ctx => {
     stopLive();
     active = entry;
     busy = false;
-    page = 'current';
-    syncLive();
     return refresh();
   }
 
-  // Opening the panel reads once. Only opted-in tabs repeat this check.
-  const timers = new Map<string, number>();
+  // One viewer per window. The host signals focus and close, but not panel blur.
+  const openTabs = new Set<string>();
   let visible = true;
-  let stream: ProcessHandle | undefined;
   let watching: number | undefined;
-  let connected = false;
+  let fallback: number | undefined;
+  let stream: ProcessHandle | undefined;
+  let connection: 'Connecting' | 'Connected' | 'Reconnecting' = 'Connecting';
   let queued = false;
   let retryAt = 0;
   app.VisibilityChanged.Connect(shown => { visible = shown; syncLive(); });
-  app.RouteChanged?.Connect(() => syncLive());
+  app.RouteChanged.Connect(() => syncLive());
+
+  function liveVisible() {
+    const id = app.Route().sessionId;
+    return visible && id && openTabs.has(id) && layout.PanelState('overview') === 'visible';
+  }
+
+  function focus(sessionId: string) {
+    if (!configured) return;
+    openTabs.add(sessionId);
+    watching ??= setInterval(syncLive, 1000);
+    fallback ??= setInterval(() => { void refresh(); }, 60_000);
+    if (app.Route().sessionId === sessionId) return refresh();
+  }
+
+  function close(sessionId: string) {
+    openTabs.delete(sessionId);
+    if (!openTabs.size) {
+      clearInterval(watching);
+      clearInterval(fallback);
+      watching = fallback = undefined;
+    }
+    syncLive();
+  }
 
   function stopLive() {
     const previous = stream;
     stream = undefined;
     queued = false;
-    connected = false;
+    retryAt = 0;
+    connection = 'Connecting';
     previous?.Kill();
     if (previous) changed.Fire();
   }
 
-  function liveVisible() {
-    const id = app.Route().sessionId;
-    return visible && id && timers.has(id) && layout.PanelState('overview') === 'visible';
+  function retry() {
+    retryAt = clock.Now() + 30_000;
+    connection = 'Reconnecting';
+    changed.Fire();
   }
 
   // Keep viewer credentials and private CA handling inside the trusted CLI.
   // Its line-buffered stdout is a hint only. All data comes through overview.
   function syncLive() {
     if (!liveVisible()) return stopLive();
-    if (stream || clock.Now() < retryAt || active.failure || !active.snapshot) return;
+    if (stream || busy || clock.Now() < retryAt || active.failure) return;
+    // A tab can receive focus before its panel region becomes visible.
+    if (!active.snapshot) { void refresh(); return; }
     const { viewer, ca } = active;
     let child: ProcessHandle;
     try {
       child = process.Spawn({
         program: node, args: [cli, 'listen', viewer], env: ca ? { NODE_EXTRA_CA_CERTS: ca } : {},
       });
-    } catch { retryAt = clock.Now() + 30_000; return; }
+    } catch { return retry(); }
     stream = child;
     child.Output.Connect((channel, line) => {
       if (stream !== child || channel !== 'stdout') return;
@@ -176,19 +204,17 @@ export default plugin.defineWindow(ctx => {
       if (hint === 'rejected') return rejected();
       if (!liveVisible()) return stopLive();
       if (!['ready', 'changed', 'offline'].includes(hint)) return;
-      connected = hint !== 'offline';
+      connection = hint === 'offline' ? 'Reconnecting' : 'Connected';
       changed.Fire();
-      if (!connected || page !== 'current') return;
+      if (hint === 'offline') return;
       if (busy) queued = true;
       else return refresh();
     });
     child.Exited.Connect(exit => {
       if (stream !== child) return;
       stream = undefined;
-      connected = false;
       if (exit.code === 2) return rejected();
-      retryAt = clock.Now() + 30_000;
-      changed.Fire();
+      retry();
     });
   }
 
@@ -196,42 +222,20 @@ export default plugin.defineWindow(ctx => {
     generation++;
     busy = false;
     stopLive();
-    Object.assign(active, emptyView(), { failure: 'Broker rejected viewer access. Check the viewer file and refresh.' });
-    page = 'current';
+    Object.assign(active, emptyView(), { failure: 'Broker rejected viewer access. Check the viewer file.' });
     changed.Fire();
   }
 
-  function refreshVisible(sessionId: string) {
-    if (!visible || page !== 'current' || app.Route().sessionId !== sessionId) return;
-    if (layout.PanelState('overview') === 'visible') return refresh();
-  }
-
-  function autoRefresh(sessionId: string, enabled: boolean) {
-    if (enabled === timers.has(sessionId) || !configured) return;
-    if (enabled) {
-      timers.set(sessionId, setInterval(() => refreshVisible(sessionId), 60_000));
-      // The host has no panel blur signal; check local visibility only.
-      watching ??= setInterval(syncLive, 1000);
-    } else {
-      clearInterval(timers.get(sessionId));
-      timers.delete(sessionId);
-      if (!timers.size) { clearInterval(watching); watching = undefined; }
-    }
-    syncLive();
-    changed.Fire();
-  }
-
-  // The selector chooses a direction. Only validated broker IDs can reach argv.
-  function cursor(section: string, current: number | null, older?: number | null) {
-    if (active.tab !== section || page === 'current') return current;
-    return page === 'older' ? older ?? null : null;
-  }
-
-  async function refresh() {
-    if (busy || !configured) return;
+  // Only the current snapshot's validated cursor can reach argv.
+  async function refresh(direction: 'current' | 'older' | 'latest' = 'current') {
+    if (busy || !configured || !liveVisible()) return;
     const request = generation;
     const source = active;
     const { viewer, ca, workspace, snapshot, before, activityBefore } = source;
+    const cursor = (section: string, current: number | null, older?: number | null) => {
+      if (source.tab !== section || direction === 'current') return current;
+      return direction === 'older' ? older ?? null : null;
+    };
     const workCursor = cursor('Work', before, snapshot?.nextBefore);
     const eventCursor = cursor('Activity', activityBefore, snapshot?.nextActivityBefore);
     const args = [cli, 'overview', viewer];
@@ -244,7 +248,6 @@ export default plugin.defineWindow(ctx => {
       Object.assign(source, emptyView(), { failure });
       if (source === active) {
         stopLive();
-        page = 'current';
         if (request !== generation) changed.Fire();
       }
     }
@@ -256,7 +259,7 @@ export default plugin.defineWindow(ctx => {
         program: node, args, timeout: 15, env: ca ? { NODE_EXTRA_CA_CERTS: ca } : {},
       });
       if (result.code === 2) {
-        discard('Broker rejected viewer access. Check the viewer file and refresh.');
+        discard('Broker rejected viewer access. Check the viewer file.');
         return;
       }
       if (!result.ok || result.timedOut) throw new Error('Refresh failed');
@@ -269,10 +272,8 @@ export default plugin.defineWindow(ctx => {
       if (snapshot?.workspace !== next.workspace || workCursor !== before ||
           !next.work.some(w => w.id === source.selected)) source.selected = null;
       source.snapshot = next;
-      source.refreshed = clock.Now();
       source.before = workCursor;
       source.activityBefore = eventCursor;
-      page = 'current';
       source.failure = '';
     } catch {
       // Never display child output or host exceptions: they may contain private data.
@@ -281,9 +282,10 @@ export default plugin.defineWindow(ctx => {
     } finally {
       if (request === generation) {
         busy = false;
+        syncLive();
         if (queued) {
           queued = false;
-          if (liveVisible() && page === 'current') void refresh();
+          void refresh();
         }
         changed.Fire();
       }
@@ -291,13 +293,20 @@ export default plugin.defineWindow(ctx => {
   }
 
   function overview(s: Snapshot) {
+    const activeCount = s.agents.filter(a => a.watch === 'active').length;
     return [
       ui.row({ gap: 8, align: 'center', wrap: true, justify: 'between' }, [
-        line(`Coordinator: ${s.coordinator ?? 'None'}`), caption('Watches: unknown'),
+        line(`Coordinator: ${s.coordinator ?? 'None'}`), caption(`Active watches: ${activeCount}/${s.agents.length}`),
       ]),
       !s.agents.length && line('No agents.'),
       ...s.agents.map(a => card(a.alias, a.state, [
-        caption(`Connection: ${a.presence}`),
+        ui.row({ gap: 8, align: 'center', wrap: true }, [
+          caption(`Connection: ${a.presence}`),
+          ui.pill({ text: `Watch: ${a.watch}`, tone: a.watch === 'active' ? 'success'
+            : a.watch === 'delayed' ? 'warning' : a.watch === 'failed' ? 'danger' : undefined }),
+        ]),
+        ...(a.watchCheckedAt === null ? [] : [caption(`Last watch check: ${date(a.watchCheckedAt)}`)]),
+        ...(a.watchDuplicate ? [line('Duplicate watch subscriptions', 'status-warning')] : []),
         ...(a.focus ? [line(a.focus), caption(`Focus updated ${date(a.focusAt)}`)] : []),
         ui.row({ gap: 8, align: 'center', wrap: true }, [
           ui.badge({ text: `${a.pending} pending`, variant: a.pending ? 'accent' : 'subtle' }),
@@ -315,10 +324,12 @@ export default plugin.defineWindow(ctx => {
     if (older !== null) options.push({ value: 'older', label: `Older (before #${older})` });
     if (current !== null) options.push({ value: 'latest', label: 'Latest page' });
     return ui.row({ gap: 8, align: 'center' }, [
-      line('On refresh', 'text-weak'),
+      line('Page', 'text-weak'),
       ui.select({
-        label: 'Page', grow: 1, options, value: page, disabled: busy,
-        onChange: event => { page = event.value ?? 'current'; changed.Fire(); },
+        label: 'Page', grow: 1, options, value: 'current', disabled: busy,
+        onChange: ({ value }) => {
+          if (value === 'latest' || (value === 'older' && older !== null)) return refresh(value);
+        },
       }),
     ]);
   }
@@ -362,12 +373,21 @@ export default plugin.defineWindow(ctx => {
     ];
   }
 
+  function indicator() {
+    const label = active.failure ? 'Offline' : connection;
+    const color = label === 'Connected' ? 'status-success'
+      : label === 'Offline' ? 'status-danger' : 'status-warning';
+    return ui.row({ gap: 5, align: 'center' }, [
+      ui.text('●', { color, size: 12 }), caption(label),
+    ]);
+  }
+
   ctx.AddPanel({
     id: 'overview', title: 'Yap', description: 'Read-only workspace overview', width: 380,
-    onFocus: ({ sessionId }) => refreshVisible(sessionId),
-    onClose: ({ sessionId }) => autoRefresh(sessionId, false),
+    onFocus: ({ sessionId }) => focus(sessionId),
+    onClose: ({ sessionId }) => close(sessionId),
     render: (view, { sessionId }) => view.Memo('yap', `${sessionId}:${changed.Version()}`, () => {
-      const { snapshot: s, tab, refreshed, failure } = active;
+      const { snapshot: s, tab, failure } = active;
       const body = !s ? [] : tab === 'Work' ? work(s) : tab === 'Activity' ? activity(s) : overview(s);
       return ui.col({ w: 'full', h: 'full', pad: 12, gap: 8, fill: 'bg-base' }, [
         ui.row({ gap: 8, align: 'center' }, [
@@ -376,15 +396,7 @@ export default plugin.defineWindow(ctx => {
             options: entries.map(({ workspace }) => ({ value: workspace, label: workspace })),
             onChange: event => switchWorkspace(event.value),
           }) : ui.text(s?.workspace ?? 'Yap', { grow: 1, shrink: true, weight: 'semibold', wrap: true }),
-          ui.button({ text: 'Refresh', onPress: refresh, disabled: busy || !configured, loading: busy }),
-        ]),
-        ui.row({ gap: 8, align: 'center', justify: 'between', wrap: true }, [
-          ui.checkbox({
-            text: 'Live updates', checked: timers.has(sessionId), disabled: !configured,
-            onChange: event => autoRefresh(sessionId, event.checked === true),
-          }),
-          timers.has(sessionId) && caption(connected ? 'Connected' : '1 min fallback'),
-          refreshed !== null && caption(`Updated ${date(refreshed)}`),
+          configured && indicator(),
         ]),
         !configured ? line('Check workspace names and absolute paths in config.ts and reload Yap.', 'status-warning')
           : failure ? line((s ? 'Stale · ' : '') + failure, 'status-warning')
@@ -392,7 +404,7 @@ export default plugin.defineWindow(ctx => {
         ui.tabs({
           value: tab, variant: 'underline',
           items: ['Overview', 'Work', 'Activity'].map(label => ({ id: label, label })),
-          onChange: event => { active.tab = event.value ?? 'Overview'; page = 'current'; changed.Fire(); },
+          onChange: event => { active.tab = event.value ?? 'Overview'; changed.Fire(); },
         }),
         ui.col({ key: `${generation}:${tab}`, grow: 1, shrink: true, minH: 0, scrollY: true, gap: 8 }, body),
       ]);

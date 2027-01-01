@@ -97,7 +97,8 @@ test('rotation and revocation take effect across handles without losing mail or 
   fails('CONFLICT', () => operator.issue(member));
   const old = db.call(a, 'send', { to: 'B', text: 'old', key: 'same' });
   const { id } = db.call(b, 'send', { to: 'A', text: 'handled' });
-  db.call(a, 'inbox', { ackThrough: id });
+  db.call(a, 'inbox');
+  db.call(a, 'inbox', { ackIds: [id] });
   const waiting = db.call(b, 'send', { to: 'A', text: 'waiting' });
   const rotated = operator.issue({ ...member, rotate: true }).token;
   fails('UNAUTHORIZED', () => db.call(a, 'who'));
@@ -183,10 +184,12 @@ test('wake summaries skip stale and quiet backlog before pagination without ackn
   assert.equal(last.through, quiet);
   assert.deepEqual(ids(inbox({ ...query, after: last.through })), []);
   fails('INVALID', () => inbox({ wakeSince: now }));
-  fails('INVALID', () => inbox({ ...query, ackThrough: blocker }));
+  fails('INVALID', () => inbox({ ...query, ackIds: [blocker] }));
   assert.deepEqual(ids(inbox({ limit: 2 })), [info, old]);
-  // ackThrough is cumulative, even across senders and message kinds.
-  assert.deepEqual(ids(inbox({ ackThrough: blocker })), [question, quiet]);
+  fails('CONFLICT', () => inbox({ ackIds: [blocker] }));
+  db.call(b, 'thread', { id: blocker });
+  assert.deepEqual(inbox({ ackIds: [blocker] }), { acknowledged: 1, ackThrough: 0 });
+  assert.deepEqual(ids(inbox({ after: blocker - 1 })), [question, quiet]);
   assert.deepEqual(ids(inbox({ ...query, after: 0 })), [question]);
   assert.deepEqual(ids(db.call(b, 'thread', { id: info })), [info]);
 });
@@ -219,10 +222,12 @@ test('ack requires an incoming ID, advances monotonically and survives restart i
   const second = send(c, 'B');
   const third = send(a, 'B');
   const inbox = args => db.call(b, 'inbox', args);
-  for (const ackThrough of [sent, unrelated, foreign, third + 100]) {
-    fails('NOT_FOUND', () => inbox({ ackThrough }));
+  for (const id of [sent, unrelated, foreign, third + 100]) {
+    fails('NOT_FOUND', () => inbox({ ackIds: [id] }));
   }
-  for (const bad of [{ after: -1 }, { limit: 0 }, { limit: 26 }, { ackThrough: 0 },
+  for (const bad of [{ after: -1 }, { limit: 0 }, { limit: 26 }, { ackThrough: first },
+    { ackIds: [0] }, { ackIds: [] }, { ackIds: [second, first] }, { ackIds: [first, first] },
+    { ackIds: [first], summary: true }, { ackIds: Array.from({ length: 26 }, (_, i) => i + 1) },
     { after: Number.MAX_SAFE_INTEGER + 1 }]) fails('INVALID', () => inbox(bad));
   const page = inbox({ limit: 2 });
   assert.deepEqual(ids(page), [first, second]);
@@ -230,20 +235,50 @@ test('ack requires an incoming ID, advances monotonically and survives restart i
   assert.equal(page.through, second);
   assert.deepEqual(ids(inbox({ after: page.through })), [third]);
   assert.deepEqual(ids(inbox()), [first, second, third]);
-  assert.deepEqual(inbox({ ackThrough: second, after: third + 10 }), {
-    workspace, self: 'B', state: 'available', messages: [], through: third + 10, hasMore: false,
-  });
-  assert.deepEqual(ids(inbox({ ackThrough: first })), [third]);
-  fails('NOT_FOUND', () => inbox({ ackThrough: sent }));
+  assert.deepEqual(inbox({ ackIds: [first, second] }), { acknowledged: 2, ackThrough: second });
+  assert.deepEqual(inbox({ ackIds: [first] }), { acknowledged: 1, ackThrough: second });
+  assert.deepEqual(ids(inbox()), [third]);
+  fails('NOT_FOUND', () => inbox({ ackIds: [sent] }));
   assert.deepEqual(ids(db.call(y, 'inbox')), [foreign]);
   assert.deepEqual(ids(db.call(a, 'inbox')), [sent]);
   const reopened = restart();
   assert.deepEqual(ids(reopened.call(b, 'inbox')), [third]);
-  assert.deepEqual(reopened.call(b, 'inbox', { ackThrough: third }), {
-    workspace, self: 'B', state: 'available', messages: [], through: third, hasMore: false,
-  });
+  assert.deepEqual(reopened.call(b, 'inbox', { ackIds: [third] }), { acknowledged: 1, ackThrough: third });
   assert.equal(reopened.call(b, 'inbox', { after: first }).through, third);
   assert.deepEqual(ids(reopened.call(b, 'thread', { id: first })), [first]);
+});
+
+test('explicit receipts are atomic across gaps, rotation, retries and read boundaries', t => {
+  const { db, a, b, restart } = fixture(t);
+  const viewer = db.issueViewer({ workspace, device: 'desk' }).token;
+  const send = kind => db.call(a, 'send', { to: 'B', kind, text: 'body' }).id;
+  const first = send('blocker');
+  const question = send('question');
+  const later = send('blocker');
+  const last = send('blocker');
+  const inbox = args => db.call(b, 'inbox', args);
+  const ack = (...ackIds) => inbox({ ackIds });
+  const wake = { summary: true, wakeSince: now };
+  assert.deepEqual(ids(inbox({ summary: true })), [first, question, later, last]);
+  fails('CONFLICT', () => ack(first));
+  assert.deepEqual(ids(inbox({ limit: 3 })), [first, question, later]);
+  fails('CONFLICT', () => ack(first, question));
+  fails('CONFLICT', () => ack(first, last)); // Look-ahead row wasn't returned.
+  fails('NOT_FOUND', () => ack(first, last + 1));
+  assert.deepEqual(ack(later), { acknowledged: 1, ackThrough: 0 });
+  assert.deepEqual(ack(later), { acknowledged: 1, ackThrough: 0 });
+  assert.deepEqual(ids(inbox(wake)), [first, question, last]);
+  assert.equal(db.overview(viewer).agents.find(a => a.alias === 'B').pending, 3);
+  db.call(b, 'thread', { id: later });
+  const rotated = db.issue({ workspace, alias: 'B', server: 'new', rotate: true }).token;
+  const reopened = restart();
+  const get = args => reopened.call(rotated, 'inbox', args);
+  fails('CONFLICT', () => get({ ackIds: [first] }));
+  assert.deepEqual(ids(get()), [first, question, last]);
+  reopened.call(rotated, 'send', { to: 'A', kind: 'answer', replyTo: question, text: 'yes' });
+  assert.deepEqual(get({ ackIds: [first, question] }), { acknowledged: 2, ackThrough: later });
+  assert.deepEqual(ids(get()), [last]);
+  assert.deepEqual(ids(reopened.call(rotated, 'thread', { id: later })), [later]);
 });
 
 test('retry keys compare parsed content, scoped by workspace and sender, across restarts', t => {
@@ -300,7 +335,7 @@ test('threads admit only the pair, require incoming replies and enforce one answ
   const follow = db.call(a, 'send', { to: 'B', text: 'thanks', replyTo: sent.id });
   assert.equal(follow.threadId, id);
   assert.deepEqual(ids(db.call(b, 'inbox')), [id, separate.id, follow.id]);
-  db.call(b, 'inbox', { ackThrough: follow.id });
+  db.call(b, 'inbox', { ackIds: [id, separate.id, follow.id] });
 
   const reopened = restart();
   assert.deepEqual(reopened.call(b, 'send', answer), { ...sent, duplicate: true });

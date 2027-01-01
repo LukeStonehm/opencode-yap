@@ -37,6 +37,7 @@ test('config is portable and contains no credentials; help and config create no 
   assert.equal(invoke('grant', member.workspace, member.alias, '--out', join(root, 'x.yap')).status, 1);
   assert.equal(invoke('serve', '--port', '70000').status, 1);
   assert.equal(invoke('watch', '../bad').status, 1);
+  assert.equal(invoke('mcp', '--batch-ms', '5001').status, 1);
   assert.equal(invoke('unexpected').status, 1);
   const rejected = invoke('config', '--unexpected', 'private-value');
   assert.equal(rejected.status, 1);

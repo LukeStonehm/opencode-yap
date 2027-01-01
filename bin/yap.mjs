@@ -29,7 +29,7 @@ Read-only viewer:
   Overview prints JSON and exits 2 if the broker rejects the viewer grant.
   Shared focus includes any status emoji. Member-only detail stays hidden.
   Pending counts unacknowledged messages needing attention. Unanswered counts
-  questions without an explicit answer, even after acknowledgement.
+  questions without an explicit answer.
 
 Each participating host:
   yap config [--ca <pem>]             Print a local OpenCode MCP config fragment
@@ -38,13 +38,15 @@ Each participating host:
   yap list                            Show bindings without credentials
   yap unbind <sessionID>
   yap watch <sessionID> [--every "5 minutes"] [--expires "in 8 hours"] [--after <id>]
-  yap mcp                             Run the stdio adapter
+  yap mcp [--batch-ms <0-5000>]       Group inbox changes for 1500 ms by default
 
 YAP_HOME selects the private data directory. Serve binds only to 127.0.0.1.
 Allow at least one peer. Repeat each flag by role; use both on a dual-role host.
 Use NODE_EXTRA_CA_CERTS for a private HTTPS certificate.
 Pair prints a public key; seal or grant --seal reads it on stdin. Repeat pair to bind.
 Watch prints an MCP event definition with five-minute reconciliation. --every selects a timer.
+Overview reports event watch checks separately from adapter presence. No watch is installed.
+Use inbox ackIds for processed incoming mail. Acknowledging work never completes it.
 The adapter connects for presence after a bound session's first successful call.
 `;
 
@@ -70,7 +72,7 @@ const commands = {
   list: [0, {}],
   unbind: [1, {}],
   watch: [1, { every: string, expires: string, after: string }],
-  mcp: [0, {}],
+  mcp: [0, { 'batch-ms': string }],
 };
 
 function parse(command, args) {
@@ -197,7 +199,8 @@ async function main([command, ...args]) {
   const routes = new Bindings(home);
   if (command === 'mcp') {
     const { serveMcp } = await import('../src/mcp.mjs');
-    return serveMcp((call, observe) => routes.call(call, observe), routes);
+    const batchMs = values['batch-ms'] === undefined ? undefined : number(values['batch-ms'], 5000);
+    return serveMcp((call, observe) => routes.call(call, observe), routes, { batchMs });
   }
   try {
     if (command === 'list') return print(routes.list());

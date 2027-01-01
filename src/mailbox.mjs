@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { overviewSchema, parseAddress, parseInput, viewerAddress, YapError } from './protocol.mjs';
+import { overviewSchema, parseAddress, parseInput, viewerAddress, watchGraceMs, watchReport, YapError } from './protocol.mjs';
 import { coordinator, eventSnapshot, recordWork, setCoordinator, workReport, workSchema, workWake } from './work.mjs';
 
 const digest = token => createHash('sha256').update(token).digest();
@@ -41,6 +41,21 @@ const schema = `
   CREATE INDEX IF NOT EXISTS threads ON messages(workspace, threadId, id);
   CREATE UNIQUE INDEX IF NOT EXISTS answers ON messages(workspace, replyTo) WHERE kind = 'answer';
   CREATE INDEX IF NOT EXISTS blockers ON messages(workspace, sender, createdAt) WHERE kind = 'blocker';
+  -- Each message has exactly one recipient. Only keep records above their cursor.
+  CREATE TABLE IF NOT EXISTS receipts (
+    messageId INTEGER PRIMARY KEY REFERENCES messages(id),
+    handled INTEGER NOT NULL DEFAULT 0
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS watch_health (
+    workspace TEXT NOT NULL,
+    alias TEXT NOT NULL,
+    checkedAt INTEGER,
+    observedAt INTEGER NOT NULL,
+    failed INTEGER NOT NULL,
+    duplicate INTEGER NOT NULL,
+    PRIMARY KEY (workspace, alias),
+    FOREIGN KEY (workspace, alias) REFERENCES members(workspace, alias)
+  ) STRICT;
   CREATE TABLE IF NOT EXISTS viewers (
     workspace TEXT NOT NULL,
     device TEXT NOT NULL,
@@ -60,7 +75,8 @@ const unanswered = `kind = 'question' AND NOT EXISTS (
   SELECT 1 FROM messages reply WHERE reply.workspace = messages.workspace
     AND reply.replyTo = messages.id AND reply.kind = 'answer'
 )`;
-const actionable = `(kind IN ('answer', 'blocker') OR (${unanswered}) OR ${workWake})`;
+const outstanding = `NOT EXISTS (SELECT 1 FROM receipts WHERE messageId = messages.id AND handled = 1)`;
+const actionable = `${outstanding} AND (kind IN ('answer', 'blocker') OR (${unanswered}) OR ${workWake})`;
 
 // Keep status details, subjects, bodies and thread identifiers private.
 const metrics = `
@@ -145,6 +161,13 @@ export class Mailbox {
         WHERE ?
       `).run(workspace, alias, server, digest(token), Number(rotate));
       if (!changes) throw new YapError('CONFLICT', 'Alias already exists. Rotate its grant explicitly.');
+      if (rotate) {
+        this.#clearWatch(workspace, alias);
+        // A new grant inherits handled mail, but must fetch outstanding content itself.
+        this.#db.prepare(`DELETE FROM receipts WHERE handled = 0 AND messageId IN (
+          SELECT id FROM messages WHERE workspace = ? AND recipient = ?
+        )`).run(workspace, alias);
+      }
       const grant = { workspace, alias, server, token };
       // The CLI synchronously saves the only copy before invalidating the old grant.
       persist?.(grant);
@@ -189,6 +212,37 @@ export class Mailbox {
     return { revoked: changes > 0 };
   }
 
+  #clearWatch(workspace, alias) {
+    this.#db.prepare('DELETE FROM watch_health WHERE workspace = ? AND alias = ?').run(workspace, alias);
+  }
+
+  // Only an adapter with this member's grant can report its observations.
+  // Never change last contact, acknowledge mail or accept client timestamps.
+  recordWatch(token, args) {
+    return this.#transaction(() => {
+      const member = this.#db.prepare('SELECT workspace, alias, state FROM members WHERE tokenHash = ?')
+        .get(digest(token));
+      if (!member) throw new YapError('UNAUTHORIZED', 'Invalid grant.');
+      const result = watchReport.safeParse(args);
+      if (!result.success) throw new YapError('INVALID', 'Invalid watch report.');
+      const { workspace, alias, state } = member;
+      const { outcome, duplicate } = result.data;
+      if (outcome === 'ended' || state === 'stopped') {
+        this.#clearWatch(workspace, alias);
+      } else {
+        const now = this.#now();
+        this.#db.prepare(`
+          INSERT INTO watch_health(workspace, alias, checkedAt, observedAt, failed, duplicate)
+          VALUES (?, ?, ?, ?, ?, ?)
+          ON CONFLICT(workspace, alias) DO UPDATE SET
+            checkedAt = coalesce(excluded.checkedAt, watch_health.checkedAt),
+            observedAt = excluded.observedAt, failed = excluded.failed, duplicate = excluded.duplicate
+        `).run(workspace, alias, outcome === 'checked' ? now : null, now, Number(outcome === 'failed'), Number(duplicate));
+      }
+      return {};
+    });
+  }
+
   #report(workspace, query, caller) {
     const lead = coordinator(this.#db, workspace);
     const specialist = caller && caller !== lead ? caller : null;
@@ -198,6 +252,19 @@ export class Mailbox {
       FROM members p LEFT JOIN focus f USING (workspace, alias)
       WHERE p.workspace = ? AND p.tokenHash IS NOT NULL ORDER BY p.alias
     `).all(workspace).map(row => ({ ...row }));
+    if (!specialist) {
+      const records = this.#db.prepare('SELECT * FROM watch_health WHERE workspace = ?').all(workspace);
+      const health = new Map(records.map(row => [row.alias, row]));
+      const now = this.#now();
+      for (const agent of agents) {
+        const row = health.get(agent.alias);
+        agent.watch = !row ? 'unknown' : now >= row.observedAt + watchGraceMs ? 'delayed'
+          : row.failed ? 'failed' : 'active';
+        agent.watchCheckedAt = row?.checkedAt ?? null;
+        agent.watchObservedAt = row?.observedAt ?? null;
+        agent.watchDuplicate = Boolean(row?.duplicate) && agent.watch !== 'delayed';
+      }
+    }
     return { workspace, coordinator: lead, agents, ...workReport(this.#db, workspace, query, specialist) };
   }
 
@@ -239,6 +306,7 @@ export class Mailbox {
           return { workspace, self: alias, agents };
         }
         case 'status':
+          if (input.state === 'stopped') this.#clearWatch(workspace, alias);
           if (input.focus !== undefined) {
             this.#db.prepare(`INSERT OR REPLACE INTO focus(workspace, alias, focus, focusAt) VALUES (?, ?, ?, ?)`)
               .run(workspace, alias, input.focus, now);
@@ -316,11 +384,55 @@ export class Mailbox {
     return { ...result, duplicate: false };
   }
 
-  #inbox({ workspace, alias, state, ack }, { after, limit, summary, ackThrough, wakeSince }) {
+  // A full page establishes eligibility only. Never infer processing from
+  // delivery, work transitions, replies, watch cursors or a summary.
+  #fetched({ alias, ack }, page) {
+    const record = this.#db.prepare('INSERT OR IGNORE INTO receipts(messageId) VALUES (?)');
+    for (const message of page.messages) {
+      if (message.to === alias && message.id > ack) record.run(message.id);
+    }
+  }
+
+  #acknowledge({ workspace, alias, ack }, ids) {
+    const incoming = this.#db.prepare(`
+      SELECT (${unanswered}) AS needsAnswer FROM messages
+      WHERE workspace = ? AND recipient = ? AND id = ?
+    `);
+    const mark = this.#db.prepare('UPDATE receipts SET handled = 1 WHERE messageId = ?');
+    for (const id of ids) {
+      const row = incoming.get(workspace, alias, id);
+      if (!row) throw new YapError('NOT_FOUND', 'Incoming message not found.');
+      if (id <= ack) continue; // Retry of a compacted receipt.
+      if (row.needsAnswer) throw new YapError('CONFLICT', 'Answer the question before acknowledging it.');
+      if (!mark.run(id).changes) throw new YapError('CONFLICT', 'Fetch full mail before acknowledging it.');
+    }
+
+    // A later receipt can close a gap, including receipts from previous calls.
+    // Global IDs between two incoming messages may belong to anyone.
+    const next = this.#db.prepare(`
+      SELECT id FROM messages WHERE workspace = ? AND recipient = ? AND id > ?
+        AND ${outstanding} ORDER BY id LIMIT 1
+    `).get(workspace, alias, ack);
+    const through = this.#db.prepare(`
+      SELECT max(id) AS id FROM messages WHERE workspace = ? AND recipient = ? AND id < ?
+    `).get(workspace, alias, next?.id ?? Infinity).id ?? 0;
+    if (through > ack) {
+      this.#db.prepare('UPDATE members SET ack = ? WHERE workspace = ? AND alias = ?')
+        .run(through, workspace, alias);
+      this.#db.prepare(`DELETE FROM receipts WHERE messageId IN (
+        SELECT id FROM messages WHERE workspace = ? AND recipient = ? AND id > ? AND id <= ?
+      )`).run(workspace, alias, ack, through);
+    }
+    return { acknowledged: ids.length, ackThrough: through };
+  }
+
+  #inbox(member, { after, limit, summary, ackIds, wakeSince }) {
+    if (ackIds) return this.#acknowledge(member, ackIds);
+    const { workspace, alias, state, ack } = member;
     const filter = 'workspace = ? AND recipient = ?';
     const start = Math.max(after, ack);
     if (wakeSince !== undefined) {
-      if (!summary || ackThrough !== undefined) {
+      if (!summary) {
         throw new YapError('INVALID', 'Wake checks require summary and cannot acknowledge mail.');
       }
       const recent = `${filter} AND createdAt >= ? AND ${actionable}`;
@@ -334,20 +446,13 @@ export class Mailbox {
       }
       return { workspace, self: alias, state, ...page };
     }
-    if (ackThrough !== undefined) {
-      const received = this.#db.prepare(`
-        SELECT 1 FROM messages WHERE workspace = ? AND recipient = ? AND id = ?
-      `).get(workspace, alias, ackThrough);
-      if (!received) throw new YapError('NOT_FOUND', 'Incoming message not found.');
-      ack = Math.max(ack, ackThrough);
-      this.#db.prepare('UPDATE members SET ack = ? WHERE workspace = ? AND alias = ?')
-        .run(ack, workspace, alias);
-    }
-    const page = this.#page(filter, [workspace, alias], Math.max(start, ack), limit, summary);
+    const page = this.#page(`${filter} AND ${outstanding}`, [workspace, alias], start, limit, summary);
+    if (!summary) this.#fetched(member, page);
     return { workspace, self: alias, state, ...page };
   }
 
-  #thread({ workspace, alias }, { id, after, limit }) {
+  #thread(member, { id, after, limit }) {
+    const { workspace, alias } = member;
     const message = this.#db.prepare(`
       SELECT threadId FROM messages
       WHERE workspace = ? AND id = ? AND (sender = ? OR recipient = ?)
@@ -356,6 +461,7 @@ export class Mailbox {
     const { threadId } = message;
     const page = this.#page('workspace = ? AND threadId = ? AND (sender = ? OR recipient = ?)',
       [workspace, threadId, alias, alias], after, limit);
+    this.#fetched(member, page);
     return { threadId, ...page };
   }
 
