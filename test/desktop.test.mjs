@@ -52,7 +52,8 @@ async function host(t, config = paths, streams) {
   const { default: setup } = await import(pathToFileURL(join(dir, 'init.ts')));
   const calls = [];
   let panel, version = 0, output;
-  let sessionId = 'ses_other', state = 'visible', visibility, routeChanged;
+  let sessionId = 'ses_other', visibility, routeChanged, dispose;
+  const panels = new Map();
   streams ??= [];
   const services = {
     App: {
@@ -60,7 +61,10 @@ async function host(t, config = paths, streams) {
       RouteChanged: { Connect: handler => { routeChanged = handler; } },
       VisibilityChanged: { Connect: handler => { visibility = handler; } },
     },
-    Layout: { PanelState: id => { assert.equal(id, 'overview'); return state; } },
+    Layout: { PanelState: (id, session = sessionId) => {
+      assert.equal(id, 'overview');
+      return panels.get(session) ?? 'closed';
+    } },
     System: { Now: () => Date.now() },
     I18n: { Date: ms => `time-${ms}` },
     Process: { Spawn: spec => {
@@ -83,8 +87,9 @@ async function host(t, config = paths, streams) {
     GetService: name => { assert.ok(services[name]); return services[name]; },
     CreateSignal: () => ({ Fire: () => version++, Version: () => version }),
     AddPanel: spec => { panel = spec; },
+    Disposing: { Connect: handler => { dispose = handler; } },
   });
-  t.after(() => panel.onClose({ sessionId }));
+  t.after(() => { panel.onClose({ sessionId }); dispose?.(); });
   let tree, last;
   const view = { Memo(key, revision, build) {
     if (revision !== last) tree = build();
@@ -95,12 +100,17 @@ async function host(t, config = paths, streams) {
   const nodes = node => [node, ...(node.children ?? []).filter(Boolean).flatMap(nodes)];
   const control = (kind, label) => nodes(render()).find(n => n.kind === kind && (!label || n.label === label));
   return {
+    description: panel.description,
     route: id => { sessionId = id; routeChanged(); },
     result: value => { output = value; },
     visible: value => visibility(value),
-    layout: value => { state = value; },
-    open(result = success()) { output = result; return panel.onFocus({ sessionId }); },
-    close: () => panel.onClose({ sessionId }),
+    layout: (value, session = sessionId) => { panels.set(session, value); },
+    open(result = success()) {
+      if (!panels.has(sessionId)) panels.set(sessionId, 'visible');
+      output = result;
+      return panel.onFocus({ sessionId });
+    },
+    close: (session = sessionId) => { panels.delete(session); panel.onClose({ sessionId: session }); },
     calls, control, screen: () => JSON.stringify(render()),
     details: index => nodes(render()).filter(n => n.kind === 'button' && n.text === 'Details')[index].onPress(),
     tab: value => control('tabs').onChange({ value }),
@@ -199,6 +209,80 @@ test('a tab focused before it becomes visible connects on first display and retr
   t.mock.timers.tick(1000);
   await streams[1].output('stdout', 'ready');
   assert.match(p.screen(), /Connected/);
+});
+
+test('restored Yap tabs resume without focus and workspace selection works in an older session', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'] });
+  const streams = [];
+  const p = await host(t, multi, streams);
+  const first = success({ ...data, workspace: site.workspace });
+  const second = success({ ...data, workspace: game.workspace, coordinator: 'Maker' });
+  p.result(first);
+  // Desktop can restore a selected panel at startup without sending onFocus.
+  p.layout('visible');
+  t.mock.timers.tick(1000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(streams.length, 1);
+  await streams[0].output('stdout', 'ready');
+  p.route('new-session');
+  assert.equal(streams[0].killed, true);
+  await p.open(first);
+  await streams[1].output('stdout', 'ready');
+  p.route('ses_other');
+  await p.choose(game.workspace, second);
+  assert.equal(streams[1].killed, true);
+  assert.deepEqual(streams[2].spec.args, [paths.cli, 'listen', game.viewer]);
+  await streams[2].output('stdout', 'ready');
+  assert.match(p.screen(), /Connected/);
+  assert.match(p.screen(), /Maker/);
+  assert.doesNotMatch(p.screen(), /Lead/);
+  p.close('new-session');
+  assert.equal(streams[2].killed, undefined);
+  p.route('another-session');
+  assert.equal(streams[2].killed, true);
+  p.layout('selected');
+  t.mock.timers.tick(1000);
+  assert.equal(streams.length, 3);
+  p.layout('visible');
+  t.mock.timers.tick(1000);
+  assert.equal(streams.length, 4);
+  await streams[3].output('stdout', 'ready');
+  assert.match(p.screen(), /Connected/);
+  assert.equal(p.description, undefined);
+});
+
+test('a silent startup is replaced, but an idle connected listener is left alone', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'] });
+  const streams = [];
+  const p = await host(t, paths, streams);
+  await p.open();
+  t.mock.timers.tick(15_000);
+  assert.equal(streams[0].killed, true);
+  assert.equal(streams.length, 2);
+  streams[0].output('stdout', 'rejected');
+  streams[0].exit({ code: 2 });
+  await streams[1].output('stdout', 'ready');
+  t.mock.timers.tick(45_000);
+  assert.equal(streams.length, 2);
+  assert.match(p.screen(), /Connected/);
+  p.close();
+  const count = p.calls.length;
+  t.mock.timers.tick(120_000);
+  assert.equal(p.calls.length, count);
+  assert.equal(streams.length, 2);
+});
+
+test('repeated silent listeners cannot postpone the fallback read', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'] });
+  const streams = [];
+  const p = await host(t, paths, streams);
+  await p.open();
+  p.result(success({ ...data, coordinator: 'UpdatedLead' }));
+  for (let i = 0; i < 4; i++) t.mock.timers.tick(15_000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(p.calls.length, 2);
+  assert.match(p.screen(), /UpdatedLead/);
+  assert.equal(streams.filter(s => !s.killed).length, 1);
 });
 
 test('switching restores only the selected workspace’s data, cursors, tab and details', async t => {
@@ -563,4 +647,20 @@ test('the panel uses the real CLI without member calls; mail survives outage and
   assert.equal(db.call(lead, 'who').agents.find(a => a.alias === 'QA').seenAt, null);
   db.call(lead, 'send', { to: 'QA', text: 'Later' });
   assert.deepEqual(db.call(qa, 'inbox').messages.map(m => m.text), ['private-text', 'Later']);
+});
+
+test('overview separates operator decisions, paused conversations and overdue work from delivery totals', async t => {
+  const p = await host(t);
+  const review = { ...work, id: 22, state: 'awaiting_human_review', title: 'Illustration' };
+  const late = { ...work, expectedAt: 42, checkInBy: 31, delayReason: 'Waiting for test results',
+    dependsOn: [3], waitingFor: [{ id: 3, assignee: 'Peer', state: 'cancelled' }] };
+  await p.open(success({ ...data, work: [late], attention: [review, late],
+    delivery: { checks: 10, quiet: 9, wakes: 1, batched: 2, duplicates: 3, deferrals: 4,
+      paused: [{ alias: 'QA', count: 1, untilAt: 201 }] } }));
+  for (const field of ['Needs your attention', 'Technically verified', 'Illustration', 'Overdue', 'time-201',
+    '10 checks', '9 quiet', '1 confirmed wakes', '4 deferred']) assert.ok(p.screen().includes(field), field);
+  p.tab('Work');
+  for (const field of ['Waiting for test results', 'Check-in overdue', '#3 · Peer', 'cancelled']) {
+    assert.ok(p.screen().includes(field), field);
+  }
 });

@@ -11,16 +11,25 @@ type Settings = {
 type Agent = {
   presence: 'online' | 'stale' | 'offline' | 'unknown';
   watch: 'active' | 'delayed' | 'failed' | 'unknown';
-  watchCheckedAt: Time; watchDuplicate: boolean;
+  watchCheckedAt: Time; watchDuplicate: boolean; deliveryWatch?: boolean;
   alias: string; state: string; seenAt: Time; pending: number; unanswered: number;
   lastBlockerAt: Time; focus: string; focusAt: Time;
 };
 type Item = { id: number; title: string; assignee: string; state: string };
-type Work = Item & {
+type Timing = { expectedAt?: Time; checkInBy?: Time };
+type Delivery = {
+  checks: number; quiet: number; wakes: number; batched: number; duplicates: number; deferrals: number;
+  paused: { alias: string; count: number; untilAt: number }[];
+};
+type Attention = Item & Timing & { version: number };
+type Work = Item & Timing & {
   version: number; link: string; next: string; waitingOn: string; evidence: string; updatedAt: number;
+  delayReason?: string; humanReview?: boolean; technicallyVerified?: boolean; adopted?: boolean;
+  dependsOn?: number[]; waitingFor?: { id: number; assignee: string; state: string }[];
 };
 type Activity = Item & { workId: number; actor: string; createdAt: number };
 type Snapshot = {
+  delivery?: Delivery; attention?: Attention[]; moreAttention?: boolean;
   workspace: string; coordinator: string | null; agents: Agent[]; work: Work[]; activity: Activity[];
   nextBefore: number | null; nextActivityBefore: number | null;
 };
@@ -53,17 +62,29 @@ function viewers(settings: Settings, windows: boolean): Viewer[] {
   return workspaces;
 }
 
+const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
+const timing = (w: Timing) => time(w.expectedAt ?? null) && time(w.checkInBy ?? null);
+
+function validDelivery(d: Delivery) {
+  return [d.checks, d.quiet, d.wakes, d.batched, d.duplicates, d.deferrals].every(count) &&
+    Array.isArray(d.paused) && d.paused.every(p => text(p.alias) && id(p.count) && id(p.untilAt));
+}
+
 function parse(stdout: string): Snapshot {
   const s: Snapshot = JSON.parse(stdout);
   if (!text(s.workspace) || !s.workspace || (s.coordinator !== null && !text(s.coordinator)) ||
     (s.nextBefore !== null && !id(s.nextBefore)) ||
     (s.nextActivityBefore !== null && !id(s.nextActivityBefore)) ||
+    (s.delivery !== undefined && !validDelivery(s.delivery)) ||
+    (s.attention !== undefined && !s.attention.every(w => item(w) && id(w.version) && timing(w))) ||
     !s.agents.every(a => [a.alias, a.state, a.focus].every(text) &&
       ['online', 'stale', 'offline', 'unknown'].includes(a.presence) &&
       ['active', 'delayed', 'failed', 'unknown'].includes(a.watch) && typeof a.watchDuplicate === 'boolean' &&
       [a.seenAt, a.lastBlockerAt, a.focusAt, a.watchCheckedAt].every(time) &&
       [a.pending, a.unanswered].every(n => Number.isSafeInteger(n) && n >= 0)) ||
-    !s.work.every(w => item(w) && id(w.version) && Number.isSafeInteger(w.updatedAt) &&
+    !s.work.every(w => item(w) && timing(w) && text(w.delayReason ?? '') &&
+      (!w.dependsOn || w.dependsOn.every(id)) &&
+      (!w.waitingFor || w.waitingFor.every(dep => id(dep.id) && text(dep.assignee) && text(dep.state))) && id(w.version) && Number.isSafeInteger(w.updatedAt) &&
       [w.link, w.next, w.waitingOn, w.evidence].every(text)) ||
     !s.activity.every(e => item(e) && id(e.workId) && text(e.actor) && Number.isSafeInteger(e.createdAt))) {
     throw new Error('Invalid overview');
@@ -85,13 +106,13 @@ function heading(value: string) {
 
 function card(title: string, state: string, children: UiNode[]) {
   const tone = state === 'blocked' ? 'danger'
-    : state === 'verified' || state === 'available' ? 'success'
-    : state === 'awaiting_reply' || state === 'busy' ? 'warning'
+    : state === 'verified' || state === 'approved' || state === 'available' ? 'success'
+    : state === 'awaiting_reply' || state === 'changes_requested' || state === 'human_review' || state === 'busy' ? 'warning'
     : state === 'ready_for_review' || state === 'in_progress' ? 'accent' : undefined;
   const label = state ? state[0].toUpperCase() + state.slice(1).replaceAll('_', ' ') : 'Unknown';
   return ui.col({ gap: 7, pad: 12, fill: 'surface-1', radius: 8 }, [
     ui.row({ gap: 8, align: 'center', wrap: true }, [
-      heading(title), ui.pill({ text: label, tone }),
+      heading(title), state ? ui.pill({ text: label, tone }) : null,
     ]),
     ...children,
   ]);
@@ -132,47 +153,45 @@ export default plugin.defineWindow(ctx => {
     return refresh();
   }
 
-  // One viewer per window. The host signals focus and close, but not panel blur.
-  const openTabs = new Set<string>();
+  // Desktop can restore an already selected tab without firing onFocus.
+  // Check the routed session's actual panel state, even on a cold restore.
   let visible = true;
-  let watching: number | undefined;
   let fallback: number | undefined;
   let stream: ProcessHandle | undefined;
   let connection: 'Connecting' | 'Connected' | 'Reconnecting' = 'Connecting';
   let queued = false;
   let retryAt = 0;
+  let readyBy = 0;
+  // The host doesn't signal panel blur. Only this local layout check runs
+  // while the tab is closed; no CLI, viewer connection or fallback reads.
+  const watching = configured ? setInterval(syncLive, 1000) : undefined;
   app.VisibilityChanged.Connect(shown => { visible = shown; syncLive(); });
   app.RouteChanged.Connect(() => syncLive());
+  ctx.Disposing.Connect(() => {
+    visible = false;
+    generation++;
+    clearInterval(watching);
+    stopLive();
+  });
 
   function liveVisible() {
     const id = app.Route().sessionId;
-    return visible && id && openTabs.has(id) && layout.PanelState('overview') === 'visible';
-  }
-
-  function focus(sessionId: string) {
-    if (!configured) return;
-    openTabs.add(sessionId);
-    watching ??= setInterval(syncLive, 1000);
-    fallback ??= setInterval(() => { void refresh(); }, 60_000);
-    if (app.Route().sessionId === sessionId) return refresh();
-  }
-
-  function close(sessionId: string) {
-    openTabs.delete(sessionId);
-    if (!openTabs.size) {
-      clearInterval(watching);
-      clearInterval(fallback);
-      watching = fallback = undefined;
-    }
-    syncLive();
+    return configured && visible && id && layout.PanelState('overview', id) === 'visible';
   }
 
   function stopLive() {
+    clearInterval(fallback);
+    fallback = undefined;
+    stopListener('Connecting');
+  }
+
+  function stopListener(next: 'Connecting' | 'Reconnecting') {
     const previous = stream;
     stream = undefined;
     queued = false;
+    readyBy = 0;
     retryAt = 0;
-    connection = 'Connecting';
+    connection = next;
     previous?.Kill();
     if (previous) changed.Fire();
   }
@@ -187,6 +206,10 @@ export default plugin.defineWindow(ctx => {
   // Its line-buffered stdout is a hint only. All data comes through overview.
   function syncLive() {
     if (!liveVisible()) return stopLive();
+    // A spawned process can miss its initial ready/exit signal. Once the
+    // listener has reported, the CLI handles idle sockets and reconnects.
+    if (stream && readyBy && clock.Now() >= readyBy) stopListener('Reconnecting');
+    fallback ??= setInterval(() => { void refresh(); }, 60_000);
     if (stream || busy || clock.Now() < retryAt || active.failure) return;
     // A tab can receive focus before its panel region becomes visible.
     if (!active.snapshot) { void refresh(); return; }
@@ -198,12 +221,14 @@ export default plugin.defineWindow(ctx => {
       });
     } catch { return retry(); }
     stream = child;
+    readyBy = clock.Now() + 15_000;
     child.Output.Connect((channel, line) => {
       if (stream !== child || channel !== 'stdout') return;
       const hint = line.trim();
       if (hint === 'rejected') return rejected();
       if (!liveVisible()) return stopLive();
       if (!['ready', 'changed', 'offline'].includes(hint)) return;
+      readyBy = 0;
       connection = hint === 'offline' ? 'Reconnecting' : 'Connected';
       changed.Fire();
       if (hint === 'offline') return;
@@ -292,9 +317,34 @@ export default plugin.defineWindow(ctx => {
     }
   }
 
+  function timingLines(w: Timing) {
+    const now = clock.Now();
+    return [
+      ...(w.expectedAt ? [w.expectedAt <= now ? line(`Overdue · ${date(w.expectedAt)}`, 'status-warning')
+        : caption(`Expected ${date(w.expectedAt)}`)] : []),
+      ...(w.checkInBy ? [w.checkInBy <= now ? line(`Check-in overdue · ${date(w.checkInBy)}`, 'status-warning')
+        : caption(`Check in by ${date(w.checkInBy)}`)] : []),
+    ];
+  }
+
   function overview(s: Snapshot) {
     const activeCount = s.agents.filter(a => a.watch === 'active').length;
+    const d = s.delivery;
+    const reviews = s.attention?.filter(w => w.state === 'awaiting_human_review') ?? [];
+    const team = s.attention?.filter(w => w.state !== 'awaiting_human_review') ?? [];
     return [
+      ...(!reviews.length && !d?.paused.length ? [] : [heading('Needs your attention')]),
+      ...reviews.map(w => card(`#${w.id} · ${w.title}`, 'human_review', [
+        line(`${w.assignee} · Technically verified`), caption(`Decision pending · Version ${w.version}`),
+      ])),
+      ...(d?.paused ?? []).map(p => line(`${p.alias}: ${p.count} automatic wake pauses until ${date(p.untilAt)}`, 'status-warning')),
+      ...(!team.length ? [] : [heading('Team attention')]),
+      ...team.map(w => card(`#${w.id} · ${w.title}`, w.state, [caption(w.assignee), ...timingLines(w)])),
+      ...(s.moreAttention ? [caption('More items need attention. Check the Work pages.')] : []),
+      ...(d ? [card('Delivery · last 24 hours', '', [
+        line(`${d.checks} checks · ${d.quiet} quiet · ${d.wakes} confirmed wakes`),
+        caption(`${d.batched} additional IDs batched · ${d.duplicates} duplicate sends avoided · ${d.deferrals} deferred`),
+      ])] : []),
       ui.row({ gap: 8, align: 'center', wrap: true, justify: 'between' }, [
         line(`Coordinator: ${s.coordinator ?? 'None'}`), caption(`Active watches: ${activeCount}/${s.agents.length}`),
       ]),
@@ -306,6 +356,7 @@ export default plugin.defineWindow(ctx => {
             : a.watch === 'delayed' ? 'warning' : a.watch === 'failed' ? 'danger' : undefined }),
         ]),
         ...(a.watchCheckedAt === null ? [] : [caption(`Last watch check: ${date(a.watchCheckedAt)}`)]),
+        ...(d && a.watch === 'active' && !a.deliveryWatch ? [line('Check watch upgrade', 'status-warning')] : []),
         ...(a.watchDuplicate ? [line('Duplicate watch subscriptions', 'status-warning')] : []),
         ...(a.focus ? [line(a.focus), caption(`Focus updated ${date(a.focusAt)}`)] : []),
         ui.row({ gap: 8, align: 'center', wrap: true }, [
@@ -341,12 +392,18 @@ export default plugin.defineWindow(ctx => {
       ...s.work.map(w => {
         const expanded = w.id === active.selected;
         return card(`#${w.id} · ${w.title}`, w.state, [
-          line(`Assigned to ${w.assignee}`),
+          line(`${w.adopted ? 'Adopted · ' : 'Assigned to '}${w.assignee}`),
+          ...timingLines(w),
+          ...(w.delayReason ? [line(`Delay: ${w.delayReason}`, 'status-warning')] : []),
+          ...(w.humanReview ? [caption(w.technicallyVerified ? 'Technically verified' : 'Human approval required')] : []),
+          ...(w.waitingFor ?? []).map(dep => line(`Waiting for #${dep.id} · ${dep.assignee} (${dep.state})`, 'status-warning')),
+          ...(w.dependsOn?.length && !w.waitingFor?.length ? [caption('Dependencies cleared')] : []),
           ...(w.waitingOn ? [line(`Waiting on: ${w.waitingOn}`, 'status-warning')] : []),
           ...(w.next ? [line(`Next: ${w.next}`)] : []),
           ...(expanded ? [
             ui.divider(),
             caption(`Coordinator: ${s.coordinator ?? 'None'}  ·  Version ${w.version}`),
+            ...(w.dependsOn?.length ? [caption(`Dependencies: #${w.dependsOn.join(', #')}`)] : []),
             line(`Evidence: ${w.evidence || 'None'}`),
             line(`Link: ${w.link || 'None'}`),
           ] : []),
@@ -383,9 +440,9 @@ export default plugin.defineWindow(ctx => {
   }
 
   ctx.AddPanel({
-    id: 'overview', title: 'Yap', description: 'Read-only workspace overview', width: 380,
-    onFocus: ({ sessionId }) => focus(sessionId),
-    onClose: ({ sessionId }) => close(sessionId),
+    id: 'overview', title: 'Yap', width: 380,
+    onFocus: ({ sessionId }) => { if (app.Route().sessionId === sessionId) return refresh(); },
+    onClose: ({ sessionId }) => { if (app.Route().sessionId === sessionId) stopLive(); },
     render: (view, { sessionId }) => view.Memo('yap', `${sessionId}:${changed.Version()}`, () => {
       const { snapshot: s, tab, failure } = active;
       const body = !s ? [] : tab === 'Work' ? work(s) : tab === 'Activity' ? activity(s) : overview(s);

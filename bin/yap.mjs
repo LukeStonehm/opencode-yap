@@ -19,6 +19,7 @@ Broker host:
   yap seal <workspace> <alias> --server <name> --grant <private-file>
   yap revoke <workspace> <alias>
   yap coordinator <workspace> <alias> [--replace]
+  yap review <workspace> <id> --version <version> (--approve | --changes <next>)
   yap viewer <workspace> <device> --out <new-file> [--url <origin>] [--rotate]
   yap revoke-viewer <workspace> <device>
 
@@ -38,14 +39,18 @@ Each participating host:
   yap list                            Show bindings without credentials
   yap unbind <sessionID>
   yap watch <sessionID> [--every "5 minutes"] [--expires "in 8 hours"] [--after <id>]
+  yap migrate-watch <sessionID>       Print guarded Code Mode update for an existing event watch
   yap mcp [--batch-ms <0-5000>]       Group inbox changes for 1500 ms by default
 
 YAP_HOME selects the private data directory. Serve binds only to 127.0.0.1.
 Allow at least one peer. Repeat each flag by role; use both on a dual-role host.
 Use NODE_EXTRA_CA_CERTS for a private HTTPS certificate.
 Pair prints a public key; seal or grant --seal reads it on stdin. Repeat pair to bind.
-Watch prints an MCP event definition with five-minute reconciliation. --every selects a timer.
-Overview reports event watch checks separately from adapter presence. No watch is installed.
+Watch prints an MCP event definition with five-minute reconciliation. --every selects a timer
+in whole seconds, minutes, hours or days (up to seven days).
+Watches defer bursts after six chat wakes in ten minutes. No watch is installed.
+Overview includes attention and 24-hour delivery diagnostics. Only a local
+operator can approve technically verified work marked for human review.
 Use inbox ackIds for processed incoming mail. Acknowledging work never completes it.
 The adapter connects for presence after a bound session's first successful call.
 `;
@@ -62,6 +67,8 @@ const commands = {
   seal: [2, { server: string, grant: string }],
   revoke: [2, {}],
   coordinator: [2, { replace: flag }],
+  review: [2, { version: string, approve: flag, changes: string }],
+  'migrate-watch': [1, {}],
   viewer: [2, { out: string, url: string, rotate: flag }],
   'revoke-viewer': [2, {}],
   overview: [1, { before: string, 'activity-before': string }],
@@ -140,6 +147,13 @@ async function broker(command, a, b, options) {
       const member = parseAddress({ workspace: a, alias: b });
       return print(mailbox.setCoordinator({ ...member, replace: options.replace ?? false }));
     }
+    if (command === 'review') {
+      if (!!options.approve === (options.changes !== undefined)) {
+        throw new YapError('INVALID', 'Choose --approve or --changes.');
+      }
+      return print(mailbox.review({ workspace: a, id: cursor(b), version: cursor(options.version),
+        ...(options.approve ? { action: 'approve' } : { action: 'human_changes', next: options.changes }) }));
+    }
     if (command === 'viewer' || command === 'revoke-viewer') {
       const viewer = viewerAddress.safeParse({ workspace: a, device: b });
       if (!viewer.success) throw new YapError('INVALID', 'Use a lowercase workspace path and a simple device name.');
@@ -177,7 +191,7 @@ async function main([command, ...args]) {
     if (!values.grant) throw new YapError('INVALID', 'Specify an existing private grant with --grant.');
     return print(seal(home, member, await publicInput(), save => save(readGrant(values.grant))));
   }
-  if (['serve', 'grant', 'revoke', 'coordinator', 'viewer', 'revoke-viewer'].includes(command)) {
+  if (['serve', 'grant', 'revoke', 'coordinator', 'review', 'viewer', 'revoke-viewer'].includes(command)) {
     return broker(command, a, b, values);
   }
   if (command === 'listen') {
@@ -212,6 +226,10 @@ async function main([command, ...args]) {
       const { pair } = await import('../src/pairing.mjs');
       const member = parseAddress({ workspace: b, alias: c, server: values.server }, true);
       return print(await pair(home, routes, a, member, values.url, values.replace));
+    }
+    if (command === 'migrate-watch') {
+      const { migration } = await import('../src/watch.mjs');
+      return process.stdout.write(migration(a, routes.get(a)) + '\n');
     }
     if (command === 'watch') {
       const { watchDefinition } = await import('../src/watch.mjs');

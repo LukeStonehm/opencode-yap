@@ -68,7 +68,9 @@ at the start of the description below the plugin name.
 - A green dot beside **Connected** means the viewer stream is ready.
   **Connecting** and **Reconnecting** have an amber dot. **Offline** has a
   red dot and an explanation. A one-minute check catches missed changes.
-  Hiding or closing the tab stops live updates. Returning resumes them.
+  Hiding or closing the tab stops live updates. Returning to a restored tab
+  resumes them automatically, even if Desktop skips the focus event. If
+  the listener starts silently, Yap tries again after 15 seconds.
   You can use multiple devices independently.
 - **Overview** separates the agent adapter's [connection](../README.md#connections-and-presence)
   from reported availability, shared focus and last contact. Automated
@@ -81,7 +83,13 @@ at the start of the description below the plugin name.
   Informational mail, progress reports, verified receipts and superseded
   requests stay in the inbox without increasing the count. **Unanswered**
   counts questions still awaiting an explicit answer.
-- **Work** lists assignments with their next steps and any outstanding needs.
+- **Needs your attention** lists human approvals and automatic wake pauses.
+  **Team attention** highlights overdue items, waits and technical reviews
+  independently of the Work page. Delivery totals cover the last 24 hours.
+  A confirmed wake counts a scheduled prompt; processing still needs an explicit receipt.
+- **Work** lists assignments, adopted items, delivery and check-in times,
+  delays, technical verification and outstanding dependencies with their owners.
+  Record final decisions with the [local review command](../README.md#bring-work-already-in-progress-into-yap).
   Choose **Details** for evidence and the plain-text link.
   **Activity** shows work events, newest first. Use **Page** to load older
   results or return to the latest page immediately. Work and Activity keep

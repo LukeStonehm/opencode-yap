@@ -1,7 +1,8 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { overviewSchema, parseAddress, parseInput, viewerAddress, watchGraceMs, watchReport, YapError } from './protocol.mjs';
-import { coordinator, eventSnapshot, recordWork, setCoordinator, workReport, workSchema, workWake } from './work.mjs';
+import { decision, overviewSchema, parseAddress, parseInput, viewerAddress, watchGraceMs, watchReport, YapError } from './protocol.mjs';
+import { countDelivery, deliver, deliverySchema, diagnostics } from './delivery.mjs';
+import { attention, checkDeadlines, decide, coordinator, eventSnapshot, recordWork, setCoordinator, workReport, workSchema, workWake } from './work.mjs';
 
 const digest = token => createHash('sha256').update(token).digest();
 const profile = 'alias, server, state, detail, seenAt';
@@ -63,6 +64,7 @@ const schema = `
     PRIMARY KEY (workspace, device)
   ) STRICT;
   ${workSchema}
+  ${deliverySchema}
 `;
 
 function checkViewer(fields) {
@@ -87,7 +89,7 @@ const metrics = `
   (SELECT max(createdAt) FROM (
     SELECT createdAt FROM messages WHERE workspace = p.workspace AND sender = p.alias AND kind = 'blocker'
     UNION ALL SELECT updatedAt FROM work_history
-      WHERE workspace = p.workspace AND actor = p.alias AND state = 'blocked'
+      WHERE workspace = p.workspace AND actor = p.alias AND actor = assignee AND state = 'blocked'
   )) AS lastBlockerAt`;
 
 export class Mailbox {
@@ -189,6 +191,12 @@ export class Mailbox {
     return this.#transaction(() => setCoordinator(this.#db, { workspace, alias, replace }, this.#now()));
   }
 
+  review(args) {
+    const parsed = decision.safeParse(args);
+    if (!parsed.success) throw new YapError('INVALID', 'Invalid operator review.');
+    return this.#transaction(() => decide(this.#db, parsed.data, this.#now()));
+  }
+
   issueViewer({ workspace, device, rotate = false }, persist) {
     checkViewer({ workspace, device });
     if (typeof rotate !== 'boolean') throw new YapError('INVALID', 'Invalid rotation flag.');
@@ -213,6 +221,7 @@ export class Mailbox {
   }
 
   #clearWatch(workspace, alias) {
+    this.#db.prepare('UPDATE wake_state SET checkedAt = NULL WHERE workspace = ? AND alias = ?').run(workspace, alias);
     this.#db.prepare('DELETE FROM watch_health WHERE workspace = ? AND alias = ?').run(workspace, alias);
   }
 
@@ -265,7 +274,17 @@ export class Mailbox {
         agent.watchDuplicate = Boolean(row?.duplicate) && agent.watch !== 'delayed';
       }
     }
-    return { workspace, coordinator: lead, agents, ...workReport(this.#db, workspace, query, specialist) };
+    const result = { workspace, watchPolicy: 2, coordinator: lead, agents, ...workReport(this.#db, workspace, query, specialist) };
+    if (!specialist) {
+      const now = this.#now();
+      if (!query.id) {
+        Object.assign(result, attention(this.#db, workspace, now), { delivery: diagnostics(this.#db, workspace, now) });
+      }
+      const upgraded = new Set(this.#db.prepare('SELECT alias FROM wake_state WHERE workspace = ? AND checkedAt > ?')
+        .all(workspace, now - watchGraceMs).map(row => row.alias));
+      for (const agent of agents) if (upgraded.has(agent.alias)) agent.deliveryWatch = true;
+    }
+    return result;
   }
 
   // A viewer is never a member. Use a single read snapshot for authentication
@@ -318,6 +337,10 @@ export class Mailbox {
         case 'send':
           return this.#send(member, input, now);
         case 'inbox':
+          if (input.delivery) {
+            if (member.state === 'available') checkDeadlines(this.#db, member, now);
+            return deliver(this.#db, member, input, actionable, now);
+          }
           return this.#inbox(member, input);
         case 'thread':
           return this.#thread(member, input);
@@ -345,6 +368,7 @@ export class Mailbox {
             prior.topic !== topic || prior.replyTo !== replyTo || prior.request !== (work ? JSON.stringify(work) : null)) {
           throw new YapError('CONFLICT', 'Retry key already used for a different message.');
         }
+        countDelivery(this.#db, workspace, now, { duplicates: 1 });
         const receipt = { id: prior.id, threadId: prior.threadId, duplicate: true };
         if (work) receipt.work = eventSnapshot(this.#db, workspace, prior.id);
         return receipt;

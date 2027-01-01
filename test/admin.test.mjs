@@ -123,7 +123,7 @@ test('binding verifies the identity, rejects silent takeovers, and produces a cr
   const spec = JSON.parse(watch.stdout);
   const { watchVersion } = routes.get('ses_B');
   assert.notEqual(watchVersion, initial);
-  assert.deepEqual(spec.action.args, { workspace: member.workspace, alias: member.alias, watchVersion });
+  assert.deepEqual(spec.action.args, { workspace: member.workspace, alias: member.alias, watchVersion, timerMs: 900_000 });
   assert.equal(spec.state.after, 6);
   assert.equal(spec.trigger.every, '15 minutes');
   assert.equal(spec.expires, 'in 2 hours');
@@ -143,4 +143,27 @@ test('binding verifies the identity, rejects silent takeovers, and produces a cr
   assert.equal(invoke('unbind', 'ses_B').status, 0);
   assert.deepEqual(routes.list(), []);
   assert.equal(invoke('watch', 'ses_B').status, 1);
+});
+
+test('only local CLI review at the displayed version approves a human-gated submission', t => {
+  const { home, invoke } = lab(t);
+  const workspace = 'personal/sample';
+  invoke('list');
+  const db = new Mailbox(join(home, 'mailbox.sqlite'));
+  chmodSync(join(home, 'mailbox.sqlite'), 0o600);
+  t.after(() => db.close());
+  const [lead, qa] = ['Lead', 'QA'].map(alias => db.issue({ workspace, alias, server: 'desk' }).token);
+  db.setCoordinator({ workspace, alias: 'Lead' });
+  const send = (token, to, key, work) => db.call(token, 'send', { to, key, work, text: 'private' });
+  const { id } = send(lead, 'QA', 'task', { action: 'assign', humanReview: true, title: 'Draft', next: 'Prepare' });
+  send(qa, 'Lead', 'draft', { action: 'update', id, version: 1, state: 'ready_for_review',
+    evidence: 'Draft available', next: 'Check' });
+  send(lead, 'QA', 'checked', { action: 'verify', id, version: 2 });
+  const review = (...args) => invoke('review', workspace, String(id), '--version', ...args);
+  assert.equal(review('2', '--approve').status, 1);
+  assert.equal(review('3', '--approve', '--changes', 'Revise').status, 1);
+  const result = review('3', '--approve');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).state, 'approved');
+  assert.equal(review('3', '--approve').status, 1);
 });

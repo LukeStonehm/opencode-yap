@@ -1,6 +1,6 @@
 {
   "name": "opencode-yap",
-  "version": "0.3.2",
+  "version": "0.6.0",
   "description": "Private messages between named OpenCode sessions across machines",
   "license": "MIT",
   "private": true,

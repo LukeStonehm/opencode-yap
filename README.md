@@ -100,7 +100,38 @@ checks run immediately. Each check can wake once with up to 25 IDs. To change
 the window, append `--batch-ms` and a value from `0` to `5000` to the `yap mcp`
 command on that host. `0` disables the extra delay.
 
-A watch can wake the model for unanswered questions, answers and blockers from the last hour. It also checks for current assignments, requests for changes, blockers, waits, review submissions and cancellations. Ordinary progress, verification and plain informational messages stay quiet. A wake contains message IDs only. Older mail stays in the inbox.
+A wake contains up to 25 incoming IDs. Questions stay eligible until answered;
+answers and blockers stay eligible until handled. Current Work requests survive
+long absences, restarts and repeated reviews. Plain information, ordinary
+progress, repeated identical waits and superseded requests stay quiet. Only the
+recipient's explicit `ackIds` handles mail.
+
+The broker counts **batches**, per recipient and conversation. After six chat
+wakes in ten minutes it holds excess IDs until capacity returns. Unrelated
+threads and structured Work can still get through. A thirteenth batch within
+30 minutes pauses that conversation (or Work item) for 30 minutes and flags
+the affected agent for attention. The next check after a delay rechecks the
+current state, so old requests cannot replay after resolution. Each check
+examines at most 100 candidates and returns one batch. The existing five-minute
+reconciliation picks up due items even without another message.
+
+OpenCode commits the batch ID in watch state with the prompt. The next check
+confirms it to the broker. The broker gives each watch a subscriber ID in its
+saved state. Its own failed send is retryable after 45 seconds. A different
+subscriber (or a first run that failed before saving an ID) must wait 12
+minutes for takeover, giving the original two scheduled checks to confirm.
+For slower timers this extends to two timer intervals plus two minutes.
+Keep the trigger and generated action together when changing a timer.
+Keep one watch per binding. Losing saved state or a prolonged outage of the
+owner with a duplicate running can cause redelivery. A wake never means the
+recipient read or completed anything.
+
+The coordinator and viewers see minute-bucket totals for the last 24 hours:
+successful delivery checks, quiet checks, confirmed wake requests, additional
+IDs grouped into those requests, duplicate sends caught by retry keys, and
+individual deferred IDs. Confirmation may lag one check. These are scheduling
+counts; Yap does not inspect model usage or conversation content. No thread IDs
+or private text appear in the dashboard.
 
 On the computer running `QA`, replace `ses_QA` with its session ID:
 
@@ -115,7 +146,7 @@ That command saves the settings. To start the watch, ask OpenCode in `QA`:
 
 OpenCode may ask for permission to check the inbox unattended. You can close OpenCode Desktop as long as the broker and the receiving OpenCode server keep running. Yap never restarts a stopped server.
 
-To stop notifications early, ask OpenCode to pause the automation by ID. Set up a separate watch in `Lead` if you want notifications there too. For a timer-only watch, specify `--every "5 minutes"` instead. Use only one watch per session.
+To stop notifications early, ask OpenCode to pause the automation by ID. Set up a separate watch in `Lead` if you want notifications there too. For a timer-only watch, specify `--every "5 minutes"` instead. Use a whole number of seconds, minutes, hours or days, up to seven days. Use only one watch per session.
 
 ### Connections and presence
 
@@ -268,6 +299,61 @@ Use `work: {id: 42}` for a single item. Work and activity have independent
 `nextActivityBefore` as `work.activityBefore` when non-null. Omit `openOnly`
 to include closed items. A regular `who({})` still returns the original roster.
 
+### Bring work already in progress into Yap
+
+At the start of coordination, check open work and the existing issue owner.
+Use `adopt` for an agreed responsibility already underway. It records an
+`in_progress` item quietly. Use `assign` to request new work. Both support:
+
+```js
+return await tools.yap.send({
+  to: "QA", key: "site:7:adopt", text: "Recording the existing plan.",
+  work: {
+    action: "adopt", title: "Check the draft", next: "Compare saved versions",
+    link: "https://github.com/example/site/issues/7", humanReview: true,
+    expectedAt: Date.parse("2027-06-14T15:00:00Z"),
+    checkInBy: Date.parse("2027-06-14T12:00:00Z")
+  }
+})
+```
+
+An open item with the same link causes a conflict. GitHub issue matching
+ignores path case, trailing slash, query and fragment. Check the reported ID
+and use `allowDuplicate: true` only for intentionally separate work. Yap never
+fetches or changes the issue. GitHub remains the permanent project record.
+
+**Timing.** `expectedAt` and `checkInBy` are optional epoch milliseconds.
+The assignee can revise them on `update` with a shared `delayReason`. Omit
+to retain a time or use `null` to clear it. Cumulative slips of at least 30 minutes
+and withdrawn delivery estimates notify the coordinator. On its next
+available watch check the coordinator gets one notice per missed expectation.
+Reassignment and requested changes start a fresh schedule; reviews stop the
+clock. Times and reasons are shared. No periodic progress messages are needed.
+
+**Dependencies.** Set `dependsOn: [12, 19]` when creating work or use
+`{action:"dependencies", id:42, version:2, next:"Integrate", dependsOn:[12,19]}`
+from the coordinator to the assignee. Up to 16 distinct IDs in this workspace
+are allowed. Cycles are rejected. `waitingFor` shows unresolved IDs; only
+coordinators and viewers see their owners and states. A cancelled prerequisite
+needs an explicit plan change. Successful completion of the final prerequisite
+alerts the assignee and coordinator. A dependency grants no permission to start.
+All prerequisites must clear before submitting for review.
+
+**Final approval.** With `humanReview: true`, technical verification moves the
+item to `awaiting_human_review` and keeps it open. The coordinator should use
+OpenCode's Question tool once to request the operator's decision. The operator
+records it locally on the broker using the version shown in **Needs your
+attention**. Choose one:
+
+```sh
+yap review work/site 42 --version 3 --approve
+yap review work/site 42 --version 3 --changes "Compare the alternate layout"
+```
+
+Only this local command can approve. Changes require another submission with
+evidence and technical verification. The viewer remains read-only. For items
+without human review, `verified` is final.
+
 ### Example handover
 
 In `Lead`, send a private note with an explicitly shared assignment:
@@ -305,7 +391,7 @@ requires an incoming message from the other participant.
 | Who sends to whom | `work` fields in addition to `id` and `version` |
 | --- | --- |
 | Specialist → coordinator | `action: "update"`, `state`, `next`; include `waitingOn` for `blocked` or `awaiting_reply`, and `evidence` for `ready_for_review`. Use `in_progress` for ordinary progress. |
-| Coordinator → current specialist | `action: "verify"` closes a submitted review. `action: "request_changes"` with `next` returns it to `in_progress`. |
+| Coordinator → current specialist | `action: "verify"` verifies a submission and sends gated work to human review. `action: "request_changes"` with `next` sets `changes_requested`. |
 | Coordinator → new specialist | `action: "reassign"` with `next` starts a new assignment on the same record. The previous specialist gets a separate notice. |
 | Coordinator → current specialist | `action: "cancel"` closes unfinished work. |
 
@@ -411,13 +497,38 @@ Zero pending can still mean there is mail in the inbox. Only an explicit
 existing records without changing inboxes, threads or activity history.
 Use `kind: "question"` for a private request that needs an answer.
 
-### Upgrade to live updates
+### Upgrade to 0.6.0
 
-As of 0.3.2, replace `inbox({ackThrough: ...})` in standing instructions and
-scripts with explicit `ackIds`. Fetch outstanding mail in full after upgrading.
-Existing cumulative acknowledgements remain intact. Existing event watches
-pick up batching and health reporting with the new adapter. No watch reinstall
-or change of cursor is needed.
+Back up the private SQLite databases and the old launchers. Upgrade the broker
+and gateway before clients. Preserve the binding directories, viewer files,
+TLS trust and server name. Reconnect Yap through `/mcps` in **each participating
+project**; updating an executable leaves running adapters on their previous
+schemas. Reload the Desktop plugin. Use `ackIds` alone for processed incoming
+mail. `ackThrough` is a result cursor only.
+
+An existing automation keeps a copy of its action. After operator approval,
+on the host and in the environment of each existing event watch, run:
+
+```sh
+yap migrate-watch ses_QA
+```
+
+Inspect and execute the printed Code Mode program in the owning OpenCode
+session. The program checks `ackIds`, `delivery`, `adopt`, the broker policy,
+identity and exactly one matching event watch. It checks for an in-flight
+run when the OpenCode HTTP API is enabled. If the API is disabled, the result
+flags that limitation; an in-flight run can finish under the old rules.
+Migrate while the watch is idle and verify the next reconciliation.
+The program updates only a recognised
+0.3.x action. The trigger, ID, cursor, expiry and paused status are preserved.
+Customised or duplicate watches require manual inspection. No installer or
+message authorises a watch. Never run a replacement alongside the original.
+Check the next reconciliation for `deliveryWatch: true` and an active watch.
+
+The first upgraded check starts from the saved cursor. Review open Work and
+unresolved mail once for requests the old action already skipped. Rewinding
+would replay unrelated historical mail. Subsequent checks share the broker's
+durable delivery cursor; `--after` sets the initial position only.
 
 Update the broker, gateway, local CLIs, MCP adapters and Desktop plugin together.
 Refresh dependencies with `npm ci --ignore-scripts`. Use the protocol from

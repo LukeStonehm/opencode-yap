@@ -24,16 +24,28 @@ const link = shared(512).refine(value => {
 });
 const change = { id, version: id };
 const next = shared(240);
+const instant = z.int().positive().max(8_640_000_000_000_000).nullable().optional();
+const schedule = { expectedAt: instant, checkInBy: instant, delayReason: shared(160).optional() };
+const dependencies = z.array(id).max(16).refine(ids => new Set(ids).size === ids.length);
 const work = z.union([
-  z.strictObject({ action: z.literal('assign'), title: shared(140), next, link: link.optional() }),
+  z.strictObject({
+    action: z.enum(['assign', 'adopt']), title: shared(140), next, link: link.optional(),
+    ...schedule, humanReview: z.boolean().optional(), dependsOn: dependencies.optional(),
+    allowDuplicate: z.boolean().optional(),
+  }),
   z.strictObject({
     action: z.literal('update'), ...change,
     state: z.enum(['in_progress', 'blocked', 'awaiting_reply', 'ready_for_review']),
-    next, waitingOn: shared(160).optional(), evidence: shared(600).optional(),
+    next, waitingOn: shared(160).optional(), evidence: shared(600).optional(), ...schedule,
   }),
-  z.strictObject({ action: z.literal('reassign'), ...change, next }),
-  z.strictObject({ action: z.literal('request_changes'), ...change, next }),
+  z.strictObject({ action: z.literal('dependencies'), ...change, dependsOn: dependencies, next }),
+  z.strictObject({ action: z.literal('reassign'), ...change, next, ...schedule }),
+  z.strictObject({ action: z.literal('request_changes'), ...change, next, ...schedule }),
   z.strictObject({ action: z.enum(['verify', 'cancel']), ...change }),
+]);
+export const decision = z.union([
+  z.strictObject({ workspace, ...change, action: z.literal('approve') }),
+  z.strictObject({ workspace, ...change, action: z.literal('human_changes'), next }),
 ]);
 export const overviewSchema = z.strictObject({ before: id.optional(), activityBefore: id.optional() });
 export const viewerAddress = z.strictObject({ workspace, device: name });
@@ -42,6 +54,7 @@ export const watchReport = z.strictObject({
   outcome: z.enum(['checked', 'failed', 'ended']),
   duplicate: z.boolean(),
 });
+export const maxTimerMs = 7 * 86_400_000;
 export const reconciliationMs = 300_000;
 export const watchGraceMs = reconciliationMs + 120_000;
 
@@ -64,6 +77,10 @@ export const inputs = {
     ackIds: z.array(id).min(1).max(25).refine(ids =>
       ids.every((value, i) => !i || value > ids[i - 1])).optional(),
     wakeSince: z.int().nonnegative().optional(),
+    delivery: z.strictObject({
+      watchVersion: z.string().min(1).max(64), subscriber: z.uuid().optional(),
+      confirm: z.uuid().optional(), timerMs: z.int().positive().max(maxTimerMs).optional(),
+    }).optional(),
   }),
   thread: z.strictObject({ id, ...page }),
   status: z.strictObject({
@@ -80,6 +97,10 @@ export function parseInput(tool, args) {
   if (result.success && tool === 'inbox' && result.data.ackIds) {
     if (Object.keys(args).length !== 1) throw new YapError('INVALID', 'Send ackIds alone.');
     return { ackIds: result.data.ackIds };
+  }
+  if (result.success && tool === 'inbox' && result.data.delivery &&
+      (!result.data.summary || result.data.wakeSince !== undefined)) {
+    throw new YapError('INVALID', 'Delivery is for watch summaries only.');
   }
   // Send a single shared line so existing brokers and viewers need no upgrade.
   if (result.success && tool === 'status' && result.data.emoji !== undefined) {

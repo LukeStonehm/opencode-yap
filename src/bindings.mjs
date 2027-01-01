@@ -114,6 +114,10 @@ export class Bindings {
       this.#db.prepare('UPDATE bindings SET watchVersion = ? WHERE sessionID = ? AND token = ?')
         .run(randomUUID(), sessionID, binding.token);
     }
+    const checking = tool === 'inbox' && (args.wakeSince !== undefined || args.delivery !== undefined);
+    if (tool === 'inbox' && args.delivery && binding.watchVersion !== args.delivery.watchVersion) {
+      throw new YapError('UNBOUND', 'This watch belongs to an earlier binding.');
+    }
     const result = await request(binding, tool, args);
     // Presence is best-effort. A local unbind or socket failure after a
     // committed send must never discard its delivery receipt.
@@ -121,12 +125,12 @@ export class Bindings {
       try {
         const current = this.get(sessionID);
         if (current.token === binding.token && current.url === binding.url) {
-          observe(current, tool === 'inbox' && args.wakeSince !== undefined &&
+          observe(current, checking &&
             current.watchVersion === binding.watchVersion && result.state !== 'stopped');
         }
       } catch { /* Recheck on the next authenticated call. */ }
     }
-    if (tool === 'inbox' && args.wakeSince !== undefined) {
+    if (checking) {
       result.watchVersion = this.get(sessionID).watchVersion;
     }
     return result;

@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createBroker } from '../src/gateway.mjs';
 import { Mailbox } from '../src/mailbox.mjs';
+import { previousAction } from '../src/previous-watch.mjs';
 import { Bindings } from '../src/bindings.mjs';
 
 process.umask(0o077);
@@ -18,10 +19,11 @@ const binary = process.env.OPENCODE_BIN || 'opencode';
 const cli = join(import.meta.dirname, '../bin/yap.mjs');
 const work = 'work/demo';
 const stop = [];
-const box = new Mailbox(':memory:');
+let clockOffset = 0;
+const box = new Mailbox(':memory:', { now: () => Date.now() + clockOffset });
 const broker = createBroker(box);
 const calls = [];
-let setupCode;
+let setupCode, migrationResult;
 const responder = createServer(async (req, res) => {
   if (req.url !== '/v1/chat/completions') { res.writeHead(404).end(); return; }
   let body = '';
@@ -29,6 +31,7 @@ const responder = createServer(async (req, res) => {
   const { messages } = JSON.parse(body);
   const latest = messages.findLast(m => m.role === 'user');
   const setup = JSON.stringify(latest?.content).includes('Set up live fixture');
+  if (setup && messages.at(-1).role === 'tool') migrationResult = JSON.stringify(messages.at(-1).content).slice(0, 350);
   const code = setup && setupCode;
   if (code) setupCode = undefined;
   if (!setup) calls.push(JSON.stringify(latest?.content ?? ''));
@@ -84,6 +87,7 @@ async function start(alias, workspace = work, previous) {
       OPENCODE_DISABLE_MODELS_FETCH: 'true', OPENCODE_DISABLE_FILEWATCHER: 'true',
       OPENCODE_DISABLE_AUTOUPDATE: 'true', OPENCODE_MODELS_PATH: join(home, 'models.json'),
       OPENCODE_PASSWORD: password,
+      ...(process.env.YAP_TEST_API ? { OPENCODE_FLAGS: 'opencode_api' } : {}),
     },
   });
   const exit = once(child, 'close');
@@ -123,7 +127,7 @@ async function start(alias, workspace = work, previous) {
   const { version } = await api('info');
   const sessionID = previous?.sessionID ?? (await api('session', {
     title: `Yap fixture ${alias}`, location: { directory }, model: { providerID: 'fixture', id: 'fixed' },
-    permissions: ['execute', 'automation_update', 'automation', 'yap_who', 'yap_send', 'yap_inbox', 'yap_thread', 'yap_status']
+    permissions: ['execute', 'automation_list', 'automation_update', 'automation', 'yap_who', 'yap_send', 'yap_inbox', 'yap_thread', 'yap_status']
       .map(action => ({ action, resource: '*', effect: 'allow' })),
   })).id;
   if (!previous) {
@@ -185,9 +189,10 @@ async function start(alias, workspace = work, previous) {
     // OpenCode accepts event triggers only from a local session's tool call.
     // Have the isolated fixture issue the update, preserving the existing cursor.
     const path = `${prefix}/${watchID}`;
-    const { trigger } = yap('watch', sessionID);
+    const { trigger, action } = yap('watch', sessionID);
+    const saved = { ...action, code: previousAction };
     const before = await api(path);
-    setupCode = `return await tools.automation.update(${JSON.stringify({ id: watchID, trigger })})`;
+    setupCode = `return await tools.automation.update(${JSON.stringify({ id: watchID, trigger, action: saved, state: { ...before.state, threads: [] } })})`;
     await api(`session/${sessionID}/prompt`, { text: 'Set up live fixture' });
     await api(`experimental/session/${sessionID}/wait`, {});
     const deadline = Date.now() + 8000;
@@ -195,19 +200,42 @@ async function start(alias, workspace = work, previous) {
       const active = await api(path);
       if (active.runCount > before.runCount && !active.running) {
         assert.equal(active.lastOutcome, 'fired');
-        assert.deepEqual(active.state, before.state);
+        assert.deepEqual(active.state, { ...before.state, threads: [] });
+        setupCode = execFileSync(process.execPath, [cli, 'migrate-watch', sessionID], {
+          env: { HOME: home, YAP_HOME: data }, encoding: 'utf8',
+        });
+        await api(`session/${sessionID}/prompt`, { text: 'Set up live fixture migration' });
+        await api(`experimental/session/${sessionID}/wait`, {});
+        const upgraded = await api(path);
+        assert.ok(upgraded.action.code === action.code, `Watch migration failed: ${migrationResult}`);
+        for (const key of ['id', 'sessionID', 'trigger', 'state', 'expires']) assert.deepEqual(upgraded[key], active[key]);
+        console.log('Verified live catalog and migrated a saved action in place.');
         return async expected => {
           await api(`experimental/session/${sessionID}/wait`, {});
           const result = await api(path);
           assert.equal(result.state.after, expected);
-          assert.equal(result.runCount, active.runCount + 1);
+          assert.ok(result.runCount > upgraded.runCount);
         };
       }
       await new Promise(resolve => setTimeout(resolve, 100));
     }
-    throw new Error('Live watch did not reconcile on subscribe.');
+    const failed = await api(path);
+    throw new Error(`Live watch did not reconcile on subscribe: ${JSON.stringify([before.runCount, failed.runCount,
+      failed.lastOutcome, failed.lastOutput, migrationResult])}`);
   }
-  return { run, tick, sessionID, watchID, close, live };
+  async function duplicateCheck() {
+    // A second copy can check first at reconciliation, after the short retry
+    // lease has elapsed but before the original sends its saved confirmation.
+    const task = await api(prefix, { sessionID, ...yap('watch', sessionID, '--every', '5 minutes') });
+    try {
+      clockOffset += 300_000;
+      const before = calls.length;
+      await fire(task.id);
+      await api(`experimental/session/${sessionID}/wait`, {});
+      assert.equal(calls.length, before, 'Duplicate watch must leave the original reservation intact');
+    } finally { await api(`${prefix}/${task.id}`, undefined, 'DELETE'); }
+  }
+  return { run, tick, sessionID, watchID, close, live, duplicateCheck };
 }
 
 let modelURL, brokerURL;
@@ -220,6 +248,7 @@ try {
   const q = await lead.run('send({to:"QA",kind:"question",key:"fixture",text:"Ready? private-text"})');
   const first = await qa.tick(q.id, true);
   assert.equal(first.state.after, q.id);
+  await qa.duplicateCheck();
   await qa.tick();
   await personal.tick();
   assert.deepEqual((await personal.run('inbox({})')).messages, []);
@@ -241,7 +270,7 @@ try {
   const resumed = await back.tick(`${b.id}, ${c.id}`);
   assert.equal(resumed.runCount, 4);
   assert.equal(resumed.state.after, c.id);
-  assert.deepEqual(resumed.state.threads, [q.id, b.id, c.id]);
+  assert.ok(resumed.state.batch);
   await back.tick();
   box.setCoordinator({ workspace: work, alias: 'Lead' });
   const assigned = await lead.run('send(input.args)', {

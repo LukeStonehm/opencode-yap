@@ -212,7 +212,9 @@ test('work handoff: private snapshots, bounded ID-only wakes and quiet coordinat
         return client.call('inbox', args);
       };
       const result = await run({ ...input, now }, { yap: { inbox } });
-      assert.deepEqual(requests, [{ summary: true, after: input.state.after, limit: 25, wakeSince: now - 3_600_000 }]);
+      assert.deepEqual(requests, [{ summary: true, after: input.state.after, limit: 25,
+        delivery: { watchVersion: action.args.watchVersion,
+          ...(input.state.subscriber ? { subscriber: input.state.subscriber } : {}), ...(input.state.batch ? { confirm: input.state.batch } : {}) } }]);
       assert.equal(result?.done, undefined);
       assert.deepEqual(result?.send, expected === undefined ? undefined : { prompt: `Yap inbox IDs: ${expected}` });
       if (result?.state) input.state = result.state;
